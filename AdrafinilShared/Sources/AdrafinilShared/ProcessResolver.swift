@@ -63,6 +63,35 @@ public enum ProcessResolver {
         return result
     }
 
+    /// One coherent PID/PPID/path snapshot for power-assertion ownership classification. Returns nil
+    /// when the kernel process table cannot be read, keeping that failure distinct from an empty table.
+    public static func processSnapshot() -> [ProcessSnapshot]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        size += size / 8 + MemoryLayout<kinfo_proc>.stride * 32
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return nil }
+
+        let count = min(size / MemoryLayout<kinfo_proc>.stride, procs.count)
+        var result: [ProcessSnapshot] = []
+        result.reserveCapacity(count)
+        for i in 0 ..< count {
+            let pid = procs[i].kp_proc.p_pid
+            let parentPID = procs[i].kp_eproc.e_ppid
+            guard pid > 0, let executablePath = path(of: pid) else { continue }
+            let basename = (executablePath as NSString).lastPathComponent.lowercased()
+            let args = basename == "codex" || basename.hasPrefix("codex-") ? arguments(of: pid) ?? [] : []
+            result.append(ProcessSnapshot(
+                pid: pid,
+                parentPID: parentPID,
+                executablePath: executablePath,
+                arguments: args,
+            ))
+        }
+        return result
+    }
+
     /// Resolves the live PID of a gateway/daemon-style agent from its pid-file (see
     /// `AgentKind.gatewayPIDFileRelativePath`). Accepts either a bare integer or a JSON object with a
     /// `"pid"` field — Hermes writes `{"pid": 1006, "kind": "hermes-gateway", …}`. Returns the PID

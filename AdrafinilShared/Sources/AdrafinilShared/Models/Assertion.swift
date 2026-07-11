@@ -11,6 +11,8 @@ public enum AssertionOrigin: String, Codable, Sendable {
     case manual
     /// Auto-acquired by the daemon's process-sniffing sweep.
     case sniffed
+    /// Reconstructed from a positively identified live Codex power assertion.
+    case observedCodex
 }
 
 /// User-facing state of the guarded Codex closed-lid extension.

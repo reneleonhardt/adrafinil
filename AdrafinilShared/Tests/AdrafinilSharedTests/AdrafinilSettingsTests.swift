@@ -14,6 +14,7 @@ struct AdrafinilSettingsTests {
         #expect(s.idleReleaseSeconds == 90)
         #expect(s.processSniffingEnabled == true)
         #expect(s.autoAcquireForKnownAgents == false)
+        #expect(s.codexClosedLidExtensionEnabled == false)
         #expect(s.launchAtLogin == true)
         #expect(s.showInMenuBar == true)
         // The background-shell keep-awake is opt-in: it holds the Mac awake for a `run_in_background`
@@ -89,6 +90,7 @@ struct AdrafinilSettingsTests {
         #expect(s.chimeName == "Tink")
         #expect(s.showInMenuBar == true) // absent → default, not a decode failure
         #expect(s.keepAwakeForBackgroundBash == false) // absent → opt-in default (off)
+        #expect(s.codexClosedLidExtensionEnabled == false) // absent → experimental opt-in default (off)
         // Pre-sleep cue fields absent (config from a pre-1.5 build) → defaults, others intact.
         #expect(s.sleepSoundEnabled == true)
         #expect(s.sleepChimeWorkComplete == "default")

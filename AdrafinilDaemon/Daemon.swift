@@ -26,6 +26,7 @@ final class Daemon {
     let chimePlayer = ChimePlayer()
     let screenLocker = ScreenLocker()
     let systemPowerMonitor = SystemPowerMonitor()
+    let codexAssertionObserver = CodexAssertionObserver()
 
     var appXPCServer: AppXPCServer!
     var cliServer: CLISocketServer!
@@ -36,7 +37,17 @@ final class Daemon {
 
     private var sweepTimer: Timer?
     private var reconcileTimer: Timer?
+    private var leaseTimer: Timer?
+    private var leaseRenewalInFlight = false
     private var blockingObserver: Task<Void, Never>?
+    /// Last mode requested from the helper. Registry membership can change without a Boolean
+    /// blocking edge, so this also detects observer-only ↔ full-protection transitions.
+    private var helperRequestedBlocked: Bool?
+    private var helperRequestedIdleAssertion = false
+    private var helperSyncInFlight = false
+    private var helperSyncPending = false
+    private var helperSyncForcePending = false
+    private var helperSyncWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// Latches fired cutouts so the agent that was just cut off can't immediately re-pin a hot
     /// or draining Mac (see `CutoutLatch`). While latched, `handleAcquire` rejects.
@@ -63,6 +74,9 @@ final class Daemon {
     /// PIDs of sniffed assertions that were released (by the user or the idle sweep) and must
     /// not be re-acquired by the sniff sweep while their process lives.
     private var sniffSuppressedPids: Set<pid_t> = []
+    /// Hook edges are correlation-only while Codex assertion observation is enabled. They never
+    /// enter the blocking registry without a matching live system assertion.
+    private var codexHookCandidates: [String: Assertion] = [:]
 
     // "While you were away" tracking.
     private var lidClosedAt: Date?
@@ -91,13 +105,22 @@ final class Daemon {
             if !outcome.dropped.isEmpty {
                 log.notice("Dropped \(outcome.dropped.count) stale persisted assertion(s) (pre-boot or recycled pid)")
             }
-            await registry.replaceAll(with: outcome.kept)
-            if !outcome.dropped.isEmpty { await persistState() }
-            log.info("Restored \(outcome.kept.count) assertions from state file (paused=\(self.isPaused))")
+            let routed = CodexHookRouting.partitionRestored(
+                outcome.kept,
+                closedLidExtensionEnabled: settings.codexClosedLidExtensionEnabled,
+                ownerArgumentsOf: { ProcessResolver.arguments(of: $0) },
+            )
+            codexHookCandidates = Dictionary(
+                uniqueKeysWithValues: routed.telemetryOnly.map { ($0.key, $0) },
+            )
+            await registry.replaceAll(with: routed.blocking)
+            if !outcome.dropped.isEmpty || !routed.telemetryOnly.isEmpty { await persistState() }
+            log.info("Restored \(routed.blocking.count) blocking assertions from state file (paused=\(self.isPaused))")
         }
 
         observeBlockingState()
         wireMonitors()
+        wireCodexAssertionObserver()
 
         appXPCServer = AppXPCServer(daemon: self)
         appXPCServer.start()
@@ -123,6 +146,10 @@ final class Daemon {
 
         updateSweepTimer()
         updateReconcileTimer()
+        updateLeaseTimer()
+        if settings.codexClosedLidExtensionEnabled, !isPaused {
+            codexAssertionObserver.start()
+        }
     }
 
     // MARK: - Public API used by IPC servers
@@ -133,6 +160,8 @@ final class Daemon {
         guard paused != isPaused else { return }
         isPaused = paused
         if paused {
+            codexAssertionObserver.stop()
+            codexHookCandidates.removeAll()
             log.notice("Paused — releasing all assertions and ignoring agent acquires until resumed")
             lastReleaseCause = .userAction
             await registry.removeAll()
@@ -145,6 +174,9 @@ final class Daemon {
             // immediately.
             await persistState()
             await broadcastStatus()
+            if settings.codexClosedLidExtensionEnabled {
+                codexAssertionObserver.start()
+            }
         }
     }
 
@@ -193,6 +225,8 @@ final class Daemon {
             return .rejected("Too many active assertions — hold not placed.")
         case let .cutoutLatched(message):
             return .rejected(message)
+        case let .helperUnavailable(message):
+            return .rejected(message)
         }
         let count = await registry.snapshot().count
         log.notice("hold placed key='\(key, privacy: .public)' ttl=\(Int(ttl), privacy: .public)s pid=\(pid ?? -1, privacy: .public) reason='\(reason ?? "", privacy: .public)'")
@@ -210,6 +244,7 @@ final class Daemon {
         case paused
         case overCapacity
         case cutoutLatched(String)
+        case helperUnavailable(String)
     }
 
     @discardableResult
@@ -221,6 +256,21 @@ final class Daemon {
         if let message = cutoutLatch.rejectionMessage {
             log.notice("acquire rejected — cutout latched (key='\(assertion.key, privacy: .public)')")
             return .cutoutLatched(message)
+        }
+        if helperClient.leaseFailureLatched {
+            let message = "The privileged helper hasn't proved renewable lease support yet. Normal sleep remains enabled."
+            log.notice("acquire rejected — helper lease capability unavailable (key='\(assertion.key, privacy: .public)')")
+            return .helperUnavailable(message)
+        }
+        if assertion.tool == AgentKind.codex.rawValue,
+           assertion.origin == .hook,
+           codexHookDisposition(for: assertion) == .telemetryOnly {
+            codexHookCandidates[assertion.key] = assertion
+            if assertion.pid > 0 {
+                processWatcher.watch(pid: assertion.pid)
+            }
+            log.info("Codex hook retained as assertion-correlation telemetry (pid \(assertion.pid))")
+            return .accepted
         }
         // Cap any hook-carried TTL to the user's live max-hold. A TTL only reaches here from the
         // background-shell hook (`acquire --if-background`), which requests the CLI's 24h ceiling so
@@ -258,6 +308,11 @@ final class Daemon {
 
     @discardableResult
     func handleRelease(key: String) async -> Bool {
+        if settings.codexClosedLidExtensionEnabled,
+           codexHookCandidates.removeValue(forKey: key) != nil {
+            log.info("Released Codex hook-correlation candidate '\(key, privacy: .public)'")
+            return true
+        }
         // An explicit release is the agent's own "I'm done" (Stop hook, MCP release) — the
         // happy-path cue if this is the release that lets the Mac sleep.
         lastReleaseCause = .workComplete
@@ -283,6 +338,8 @@ final class Daemon {
 
     func handleForceReleaseAll() async {
         lastReleaseCause = .userAction
+        codexHookCandidates.removeAll()
+        codexAssertionObserver.forceRelease()
         await registry.removeAll()
         await persistAndSync(event: .released)
         // Push the unblock to the helper synchronously (rather than only via the edge-triggered
@@ -301,8 +358,10 @@ final class Daemon {
         if let latchMessage = cutoutLatch.rejectionMessage {
             warnings.append(latchMessage)
         }
-        if helperClient.lastApplyFailed, !snapshot.isEmpty {
-            warnings.append("The sleep block couldn't be fully applied — your Mac may still sleep when the lid closes. Retrying.")
+        if helperClient.leaseFailureLatched {
+            warnings.append("The helper couldn't prove renewable lease support, so Adrafinil failed closed and normal sleep remains enabled.")
+        } else if helperClient.lastApplyFailed, !snapshot.isEmpty {
+            warnings.append("The sleep block couldn't be fully applied — normal sleep remains enabled.")
         }
         if settings.thermalCutoutEnabled, !snapshot.isEmpty, temperature == nil {
             warnings.append("CPU temperature is unreadable, so the thermal cutout can't trigger.")
@@ -319,6 +378,9 @@ final class Daemon {
             paused: isPaused,
             awaySummaryPending: pendingAwaySummary != nil,
             warnings: warnings,
+            codexLidExtensionStatus: settings.codexClosedLidExtensionEnabled
+                ? (helperClient.leaseFailureLatched ? .helperUnavailable : codexAssertionObserver.status)
+                : .disabled,
         )
     }
 
@@ -336,6 +398,7 @@ final class Daemon {
     }
 
     func reloadSettings() {
+        let observerWasEnabled = settings.codexClosedLidExtensionEnabled
         settings = AdrafinilSettings.load()
         idleMonitor.idleThresholdSeconds = TimeInterval(settings.idleReleaseSeconds)
         idleMonitor.enabled = settings.idleReleaseEnabled
@@ -345,6 +408,15 @@ final class Daemon {
         batteryMonitor.enabled = settings.lowBatteryCutoutEnabled
         // The sweep only exists to auto-acquire for sniffed agents — start/stop it as that toggles.
         updateSweepTimer()
+        if settings.codexClosedLidExtensionEnabled, !observerWasEnabled, !isPaused {
+            Task { @MainActor in
+                await migrateCodexHooksToObserverCandidates()
+                codexAssertionObserver.start()
+            }
+        } else if !settings.codexClosedLidExtensionEnabled, observerWasEnabled {
+            codexAssertionObserver.stop()
+            Task { @MainActor in await restoreCodexHookCandidatesToRegistry() }
+        }
     }
 
     // MARK: - Internal
@@ -365,6 +437,7 @@ final class Daemon {
                 idleMonitor.isBlocking = blocking
                 updateSweepTimer()
                 updateReconcileTimer()
+                updateLeaseTimer()
                 // Pre-sleep cue *before* clearing the block: with the lid closed,
                 // `setBlocked(false)` is what lets the Mac sleep, so playing (and awaiting)
                 // the cue first guarantees it's audible — no race against sleep. Bounded by
@@ -374,7 +447,7 @@ final class Daemon {
                 if !blocking {
                     await playSleepCueIfNeeded()
                 }
-                await helperClient.setBlocked(blocking)
+                await syncHelperToRegistry()
                 // Going idle is the safe moment to adopt a binary an update swapped in while we
                 // were holding.
                 relaunchIfUpdatedWhenIdle()
@@ -432,13 +505,35 @@ final class Daemon {
             reconcileTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.isBlocking else { return }
-                    await self.syncHelperToRegistry()
+                    await self.syncHelperToRegistry(forceReapply: true)
                 }
             }
         } else if !isBlocking, let timer = reconcileTimer {
             timer.invalidate()
             reconcileTimer = nil
         }
+    }
+
+    /// Keeps the helper's privileged block leased only while the daemon still has live work. The
+    /// helper expires the block after 15 seconds, so a killed or wedged daemon cannot pin the Mac.
+    private func updateLeaseTimer() {
+        if isBlocking, leaseTimer == nil {
+            let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.renewHelperLeaseIfNeeded() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            leaseTimer = timer
+        } else if !isBlocking, let timer = leaseTimer {
+            timer.invalidate()
+            leaseTimer = nil
+        }
+    }
+
+    private func renewHelperLeaseIfNeeded() async {
+        guard isBlocking, !leaseRenewalInFlight else { return }
+        leaseRenewalInFlight = true
+        defer { leaseRenewalInFlight = false }
+        await helperClient.renewBlockLease()
     }
 
     /// Best-effort cleanup on SIGTERM (launchctl bootout, logout, shutdown): clear the helper's
@@ -466,6 +561,129 @@ final class Daemon {
         wireBatteryMonitor()
     }
 
+    private func wireCodexAssertionObserver() {
+        helperClient.onApplyFailure = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in await self.failClosedForHelper() }
+        }
+        helperClient.onLeaseCapabilityRecovered = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in await self.broadcastStatus() }
+        }
+        codexAssertionObserver.hookPIDSource = { [weak self] in
+            guard let self else { return [] }
+            return Set(self.codexHookCandidates.values.lazy.map(\.pid).filter { $0 > 0 })
+        }
+        codexAssertionObserver.onActiveChange = { [weak self] observed in
+            guard let self else { return }
+            Task { @MainActor in await self.reconcileObservedCodexAssertions(observed) }
+        }
+    }
+
+    /// Moves live direct-CLI Codex hooks out of the blocking registry when the opt-in is enabled at
+    /// runtime. Desktop app-server hooks remain task-scoped blocking signals; the observer cannot
+    /// safely infer Desktop work from its generic Electron assertion.
+    private func migrateCodexHooksToObserverCandidates() async {
+        var changed = false
+        for assertion in await registry.snapshot()
+            where assertion.tool == AgentKind.codex.rawValue && assertion.origin == .hook {
+            guard codexHookDisposition(for: assertion) == .telemetryOnly else { continue }
+            codexHookCandidates[assertion.key] = assertion
+            if assertion.pid > 0 {
+                processWatcher.watch(pid: assertion.pid)
+            }
+            changed = await registry.release(key: assertion.key) || changed
+        }
+        if changed {
+            await persistAndSync(event: .released)
+        }
+    }
+
+    private func restoreCodexHookCandidatesToRegistry() async {
+        let candidates = Array(codexHookCandidates.values)
+        codexHookCandidates.removeAll()
+        let valid = RestoreFilter.partition(
+            candidates,
+            bootTime: RestoreFilter.systemBootTime(),
+            pathOf: { ProcessResolver.path(of: $0) },
+        ).kept
+        var changed = false
+        for assertion in valid {
+            changed = await registry.acquire(assertion) || changed
+        }
+        if changed {
+            await persistAndSync(event: .acquired)
+        }
+    }
+
+    private func codexHookDisposition(for assertion: Assertion) -> CodexHookDisposition {
+        CodexHookRouting.disposition(
+            closedLidExtensionEnabled: settings.codexClosedLidExtensionEnabled,
+            ownerArguments: assertion.pid > 0 ? ProcessResolver.arguments(of: assertion.pid) : nil,
+        )
+    }
+
+    private func reconcileObservedCodexAssertions(_ observed: Set<ObservedCodexAssertion>) async {
+        let desired = settings.codexClosedLidExtensionEnabled && !isPaused && !cutoutLatch.isLatched
+            && !helperClient.leaseFailureLatched
+            ? observed
+            : []
+        let snapshot = await registry.snapshot()
+        let current = Dictionary(
+            snapshot.lazy.filter { $0.origin == .observedCodex }.map { ($0.key, $0) },
+            uniquingKeysWith: { first, _ in first },
+        )
+        let desiredByKey = Dictionary(desired.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        var changed = false
+
+        for key in current.keys where desiredByKey[key] == nil {
+            changed = await registry.release(key: key) || changed
+        }
+
+        var count = snapshot.count - current.keys.filter { desiredByKey[$0] == nil }.count
+        for item in desired.sorted(by: { $0.key < $1.key }) where current[item.key] == nil {
+            guard count < Self.maxAssertions else {
+                log.error("Observed Codex assertion ignored — registry is at capacity")
+                break
+            }
+            let assertion = Assertion(
+                key: item.key,
+                tool: AgentKind.codex.rawValue,
+                reason: "observed system power assertion",
+                pid: item.ownerPID,
+                processName: item.processName,
+                origin: .observedCodex,
+            )
+            if await registry.acquire(assertion) {
+                changed = true
+                count += 1
+                if item.ownerPID > 0 {
+                    processWatcher.watch(pid: item.ownerPID)
+                }
+            }
+        }
+
+        if changed {
+            if desired.isEmpty {
+                lastReleaseCause = .workComplete
+            }
+            await persistAndSync(event: desired.isEmpty ? .released : .acquired)
+        }
+    }
+
+    /// A block without a proven renewable helper lease is more dangerous than refusing the hold:
+    /// an old or wedged helper can leave the machine globally pinned. Empty the registry once and
+    /// keep the failure visible until a cheap lease probe proves helper capability again.
+    private func failClosedForHelper() async {
+        log.error("Helper protection unavailable — force-releasing all assertions")
+        lastReleaseCause = .safetyCutout
+        codexHookCandidates.removeAll()
+        codexAssertionObserver.forceRelease()
+        await registry.removeAll()
+        await persistAndSync(event: .released)
+        await syncHelperToRegistry()
+    }
+
     private func wirePowerMonitor() {
         systemPowerMonitor.onWake = { [weak self] in
             guard let self else { return }
@@ -475,7 +693,7 @@ final class Daemon {
                 // baselines are dropped too: wall-clock advanced through sleep, and a pre-sleep
                 // CPU sample would read a mid-work agent as long-idle on the first sweep.
                 self.idleMonitor.resetBaselines()
-                await self.syncHelperToRegistry()
+                await self.syncHelperToRegistry(forceReapply: true)
             }
         }
     }
@@ -527,6 +745,7 @@ final class Daemon {
         processWatcher.onProcessExit = { [weak self] pid in
             guard let self else { return }
             Task { @MainActor in
+                self.codexHookCandidates = self.codexHookCandidates.filter { $0.value.pid != pid }
                 // The agent's process exited — from the away user's perspective, it's done.
                 self.lastReleaseCause = .workComplete
                 let removed = await self.registry.releaseAll(matchingPid: pid)
@@ -575,6 +794,7 @@ final class Daemon {
                 if self.lidClosedAt != nil { self.thermalCutoutWhileClosed = true }
                 self.lastReleaseCause = .safetyCutout
                 self.cutoutLatch.trip(.thermal)
+                self.codexAssertionObserver.stop()
                 self.updateLatchRecheckTimer()
                 await self.registry.removeAll()
                 await self.persistAndSync(event: .thermalCutout)
@@ -598,6 +818,7 @@ final class Daemon {
                 if self.lidClosedAt != nil { self.lowBatteryCutoutWhileClosed = true }
                 self.lastReleaseCause = .safetyCutout
                 self.cutoutLatch.trip(.lowBattery)
+                self.codexAssertionObserver.stop()
                 self.updateLatchRecheckTimer()
                 await self.registry.removeAll()
                 await self.persistAndSync(event: .lowBatteryCutout)
@@ -625,6 +846,9 @@ final class Daemon {
             // A relaunch deferred because the latch was held can now proceed (if still idle) — the
             // cutout that was protecting state has receded, so it's safe to adopt an updated binary.
             relaunchIfUpdatedWhenIdle()
+            if !cutoutLatch.isLatched, settings.codexClosedLidExtensionEnabled, !isPaused {
+                codexAssertionObserver.start()
+            }
         }
     }
 
@@ -753,19 +977,51 @@ final class Daemon {
     private func persistAndSync(event: DaemonEvent) async {
         eventLog.append(event)
         await persistState()
-        // Helper sync is edge-triggered via the registry's blockingStateChanges stream —
-        // no redundant XPC round-trip on every acquire/release here.
+        // The Boolean edge stream cannot report an observer-only ↔ manual/hook transition while
+        // the registry stays non-empty. Mode-aware sync is deduplicated against the last request.
+        await syncHelperToRegistry()
         await broadcastStatus()
     }
 
     private func persistState() async {
         let snapshot = await registry.snapshot()
         recordAwayReleases(currentKeys: Set(snapshot.map(\.key)))
-        stateStore.save(PersistedDaemonState(assertions: snapshot, paused: isPaused))
+        // Observations are reconstructed from live kernel/process state and must not survive a
+        // daemon restart as stale blocking state.
+        let persisted = snapshot.filter { $0.origin != .observedCodex }
+        stateStore.save(PersistedDaemonState(assertions: persisted, paused: isPaused))
     }
 
-    private func syncHelperToRegistry() async {
-        let blocking = await registry.isBlocking
-        await helperClient.setBlocked(blocking)
+    private func syncHelperToRegistry(forceReapply: Bool = false) async {
+        if helperSyncInFlight {
+            helperSyncPending = true
+            helperSyncForcePending = helperSyncForcePending || forceReapply
+            await withCheckedContinuation { helperSyncWaiters.append($0) }
+            return
+        }
+
+        helperSyncInFlight = true
+        var shouldForce = forceReapply
+        while true {
+            let snapshot = await registry.snapshot()
+            let blocking = !snapshot.isEmpty
+            let requiresIdleAssertion = blocking && snapshot.contains { $0.origin != .observedCodex }
+            if shouldForce
+                || helperRequestedBlocked != blocking
+                || helperRequestedIdleAssertion != requiresIdleAssertion {
+                helperRequestedBlocked = blocking
+                helperRequestedIdleAssertion = requiresIdleAssertion
+                await helperClient.setBlocked(blocking, requiresIdleAssertion: requiresIdleAssertion)
+            }
+
+            guard helperSyncPending else { break }
+            helperSyncPending = false
+            shouldForce = helperSyncForcePending
+            helperSyncForcePending = false
+        }
+        helperSyncInFlight = false
+        let waiters = helperSyncWaiters
+        helperSyncWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 }

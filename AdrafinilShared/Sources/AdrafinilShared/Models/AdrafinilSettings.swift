@@ -43,6 +43,10 @@ public struct AdrafinilSettings: Codable, Sendable, Equatable {
     public var processSniffingEnabled: Bool = true
     public var autoAcquireForKnownAgents: Bool = false
 
+    /// Experimental: extend positively identified live Codex power assertions across lid close.
+    /// Off by default; unsupported or ambiguous assertions always fail open to normal sleep.
+    public var codexClosedLidExtensionEnabled: Bool = false
+
     /// Allow agents to place explicit, reasoned "keep awake" holds (via `adrafinil hold` or the
     /// MCP server). When false, hold requests are rejected, so only a live agent session — via its
     /// editor hooks — can keep the Mac awake.
@@ -81,6 +85,7 @@ public struct AdrafinilSettings: Codable, Sendable, Equatable {
         case idleReleaseSeconds
         case processSniffingEnabled
         case autoAcquireForKnownAgents
+        case codexClosedLidExtensionEnabled
         case agentHoldsEnabled
         case manualHoldMaxHours
         case keepAwakeForBackgroundBash
@@ -128,6 +133,7 @@ public struct AdrafinilSettings: Codable, Sendable, Equatable {
         }
         self.processSniffingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .processSniffingEnabled)) ?? d.processSniffingEnabled
         self.autoAcquireForKnownAgents = (try? c.decodeIfPresent(Bool.self, forKey: .autoAcquireForKnownAgents)) ?? d.autoAcquireForKnownAgents
+        self.codexClosedLidExtensionEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .codexClosedLidExtensionEnabled)) ?? d.codexClosedLidExtensionEnabled
         self.agentHoldsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .agentHoldsEnabled)) ?? d.agentHoldsEnabled
         self.manualHoldMaxHours = (try? c.decodeIfPresent(Double.self, forKey: .manualHoldMaxHours)) ?? d.manualHoldMaxHours
         self.keepAwakeForBackgroundBash = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwakeForBackgroundBash)) ?? d.keepAwakeForBackgroundBash

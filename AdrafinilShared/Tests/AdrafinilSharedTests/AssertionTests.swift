@@ -39,6 +39,19 @@ struct AssertionTests {
     }
 
     @Test
+    func `observed Codex origin roundtrips`() throws {
+        let a = Assertion(
+            key: "observed:codex:42:7",
+            tool: "codex",
+            pid: 42,
+            processName: "codex",
+            origin: .observedCodex,
+        )
+        let decoded = try JSONDecoder().decode(Assertion.self, from: JSONEncoder().encode(a))
+        #expect(decoded.origin == .observedCodex)
+    }
+
+    @Test
     func `zero ttl expires at acquisition`() {
         let now = Date()
         let a = Assertion(key: "k", tool: "t", pid: 1, processName: "t", acquiredAt: now, ttl: 0)

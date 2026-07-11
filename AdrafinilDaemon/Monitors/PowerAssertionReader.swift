@@ -1,3 +1,4 @@
+import AdrafinilShared
 import Foundation
 import IOKit
 
@@ -17,6 +18,10 @@ import IOKit
 /// `IOPMCopyAssertionsByProcess` is IOKit SPI (no public header); it's bound by symbol below, matching
 /// the project's existing private-power-API pattern (see `SleepBlocker`).
 enum PowerAssertionReader {
+    enum ReadError: Error {
+        case copyFailed(IOReturn)
+        case invalidPayload
+    }
     /// `AssertType` values that keep the entire system awake. Display-only types
     /// (`PreventUserIdleDisplaySleep`) are deliberately excluded — they don't keep a lid-closed,
     /// displayless Mac running, so they don't mean "agent working" for our purposes.
@@ -33,19 +38,41 @@ enum PowerAssertionReader {
     /// to a specific agent's process tree — a global "is anything blocking sleep" is almost always
     /// true and would pin the Mac awake forever.
     static func pidsPreventingSystemSleep() -> Set<pid_t> {
-        var out: Unmanaged<CFDictionary>?
-        guard IOPMCopyAssertionsByProcess(&out) == kIOReturnSuccess,
-              let raw = out?.takeRetainedValue(),
-              let byPID = raw as NSDictionary as? [Int: [[String: Any]]] else { return [] }
+        guard case let .success(records) = records() else { return [] }
+        return Set(records.map(\.ownerPID))
+    }
 
-        var pids: Set<pid_t> = []
-        for (pid, assertions) in byPID where pid > 0 {
-            let asserts = assertions.contains { assertion in
-                (assertion["AssertType"] as? String).map(systemSleepPreventingTypes.contains) ?? false
-            }
-            if asserts { pids.insert(pid_t(pid)) }
+    /// Full assertion records for Codex classification. Unlike the legacy PID-only view, a failed
+    /// SPI read remains distinguishable from a successful empty snapshot so stale observed state can
+    /// expire on its bounded watchdog instead of being refreshed by an ambiguous failure.
+    static func records() -> Result<[PowerAssertionRecord], ReadError> {
+        var out: Unmanaged<CFDictionary>?
+        let result = IOPMCopyAssertionsByProcess(&out)
+        guard result == kIOReturnSuccess else { return .failure(.copyFailed(result)) }
+        guard let raw = out?.takeRetainedValue(),
+              let byPID = raw as NSDictionary as? [Int: [[String: Any]]] else {
+            return .failure(.invalidPayload)
         }
-        return pids
+
+        var records: [PowerAssertionRecord] = []
+        for (pid, assertions) in byPID where pid > 0 {
+            for assertion in assertions {
+                guard let type = assertion["AssertType"] as? String,
+                      systemSleepPreventingTypes.contains(type) else { continue }
+                let name = assertion["AssertName"] as? String ?? ""
+                let rawID = assertion["AssertionId"] ?? assertion["GlobalUniqueID"] ?? assertion["ID"]
+                // ID-less records remain useful to the legacy PID view, but the Codex classifier
+                // rejects the empty ID: an unstable synthetic identity could create false edges.
+                let id = rawID.map { String(describing: $0) } ?? ""
+                records.append(PowerAssertionRecord(
+                    ownerPID: pid_t(pid),
+                    assertionID: id,
+                    type: type,
+                    name: name,
+                ))
+            }
+        }
+        return .success(records)
     }
 }
 
