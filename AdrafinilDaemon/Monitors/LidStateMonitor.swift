@@ -35,6 +35,12 @@ final class LidStateMonitor {
         registerNotification()
     }
 
+    /// Re-read the kernel property so status requests repair a missed notification.
+    func refresh() -> Bool {
+        updateLidState()
+        return isLidClosed
+    }
+
     private func updateLidState() {
         guard rootDomain != 0 else { return }
         let propRaw = IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)

@@ -350,6 +350,7 @@ final class Daemon {
 
     func currentStatus() async -> DaemonStatus {
         let snapshot = await registry.snapshot()
+        let lidClosed = lidMonitor.refresh()
         // While blocking, the monitor polls and `lastReadingCelsius` is current. While idle the
         // poll is stopped (no wakeups), so read once on demand for callers that want a live temp.
         let temperature = thermalMonitor.isBlocking ? thermalMonitor.lastReadingCelsius : thermalMonitor.readNow()
@@ -370,7 +371,7 @@ final class Daemon {
         return DaemonStatus(
             isBlocking: !snapshot.isEmpty,
             assertions: snapshot,
-            lidClosed: lidMonitor.isLidClosed,
+            lidClosed: lidClosed,
             helperConnected: helperClient.isConnected,
             cpuTemperatureCelsius: temperature,
             lastEvent: eventLog.last,
@@ -417,6 +418,7 @@ final class Daemon {
             codexAssertionObserver.stop()
             Task { @MainActor in await restoreCodexHookCandidatesToRegistry() }
         }
+        Task { @MainActor in await broadcastStatus() }
     }
 
     // MARK: - Internal
@@ -577,6 +579,10 @@ final class Daemon {
         codexAssertionObserver.onActiveChange = { [weak self] observed in
             guard let self else { return }
             Task { @MainActor in await self.reconcileObservedCodexAssertions(observed) }
+        }
+        codexAssertionObserver.onStatusChange = { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in await self.broadcastStatus() }
         }
     }
 

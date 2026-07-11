@@ -31,10 +31,10 @@ struct CodexHookTrustTests {
     }
 
     @Test
-    func `both events trusted reads as trusted`() throws {
+    func `all core turn events trusted reads as trusted`() throws {
         let home = try makeHome(configTOML: "")
         defer { try? FileManager.default.removeItem(at: home) }
-        let toml = configTOML(home: home, events: ["user_prompt_submit", "stop"])
+        let toml = configTOML(home: home, events: ["user_prompt_submit", "post_tool_use", "stop"])
         try toml.write(to: home.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
         #expect(CodexHookTrust.status(homeRoot: home.path) == .trusted)
     }
@@ -44,6 +44,15 @@ struct CodexHookTrustTests {
         let home = try makeHome(configTOML: nil)
         defer { try? FileManager.default.removeItem(at: home) }
         let toml = configTOML(home: home, events: ["user_prompt_submit"]) // missing stop
+        try toml.write(to: home.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
+        #expect(CodexHookTrust.status(homeRoot: home.path) == .partiallyTrusted)
+    }
+
+    @Test
+    func `missing heartbeat trust reads as partial`() throws {
+        let home = try makeHome(configTOML: nil)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let toml = configTOML(home: home, events: ["user_prompt_submit", "stop"])
         try toml.write(to: home.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
         #expect(CodexHookTrust.status(homeRoot: home.path) == .partiallyTrusted)
     }
@@ -74,12 +83,11 @@ struct CodexHookTrustTests {
         let home = try makeHome(configTOML: nil)
         defer { try? FileManager.default.removeItem(at: home) }
         let path = "\(home.path)/.codex/hooks.json"
-        // Both keys present but with empty hashes (e.g. only an enabled flag was written) → untrusted.
+        // Core keys present but with empty hashes (e.g. only an enabled flag was written) → untrusted.
         let toml = """
         [hooks.state."\(path):user_prompt_submit:0:0"]
         trusted_hash = ""
         enabled = true
-        
         [hooks.state."\(path):stop:0:0"]
         enabled = true
         """
@@ -96,7 +104,6 @@ struct CodexHookTrustTests {
         let toml = """
         [hooks.state."/Users/someone/other/hooks.json:user_prompt_submit:0:0"]
         trusted_hash = "sha256:abc"
-        
         [hooks.state."/Users/someone/other/hooks.json:stop:0:0"]
         trusted_hash = "sha256:abc"
         """
@@ -114,7 +121,8 @@ struct CodexHookTrustTests {
         let toml = """
         [hooks.state."\(path):user_prompt_submit:2:0"]
         trusted_hash = "sha256:abc"
-        
+        [hooks.state."\(path):post_tool_use:3:0"]
+        trusted_hash = "sha256:heartbeat"
         [hooks.state."\(path):stop:1:0"]
         trusted_hash = "sha256:def"
         """

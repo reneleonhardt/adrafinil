@@ -5,8 +5,9 @@ import Foundation
 /// Codex won't run a command hook until it's trusted: the user approves it in the TUI via `/hooks`,
 /// and Codex records the approval in `~/.codex/config.toml` as a table
 /// `[hooks.state."<hooks.json path>:<event>:<group>:<handler>"]` carrying a `trusted_hash` (event
-/// labels are snake_case there — `user_prompt_submit`, `stop` — even though the `hooks.json` keys are
-/// CamelCase). We detect that a `trusted_hash` is recorded for our handlers rather than recomputing
+/// labels are snake_case there — `user_prompt_submit`, `post_tool_use`, `stop` — even though the
+/// `hooks.json` keys are CamelCase). We detect that a `trusted_hash` is recorded for our handlers
+/// rather than recomputing
 /// Codex's hash: the hash is taken over Codex's *internal* normalized handler identity, so reproducing
 /// it would couple us to Codex internals and break on an upgrade. Since the installer keeps our command
 /// byte-stable — which is exactly what keeps an existing `trusted_hash` valid — a recorded hash on our
@@ -19,8 +20,8 @@ public enum CodexHookTrust {
     public enum Status: String, Sendable, Equatable {
         /// Every managed hook event has a recorded `trusted_hash`.
         case trusted
-        /// Some, but not all, managed events are trusted (e.g. the user approved the acquire hook but
-        /// not the newly-added `Stop` release).
+        /// Some, but not all, managed events are trusted (e.g. acquire and release are approved but
+        /// the heartbeat is not).
         case partiallyTrusted
         /// No managed event has a recorded `trusted_hash`.
         case untrusted
@@ -28,9 +29,9 @@ public enum CodexHookTrust {
         case unknown
     }
 
-    /// Event labels exactly as Codex keys them in `config.toml` (snake_case), for the events the Codex
-    /// integration wires. Keep in sync with `CodexIntegration`'s acquire/release events.
-    static let managedEventLabels = ["user_prompt_submit", "stop"]
+    /// Event labels exactly as Codex keys them in `config.toml` (snake_case), for the core parent-turn
+    /// events the Codex integration wires. Keep in sync with its acquire/heartbeat/release events.
+    static let managedEventLabels = ["user_prompt_submit", "post_tool_use", "stop"]
 
     /// Trust status for the Codex hooks under `homeRoot` (production passes `NSHomeDirectory()`).
     public static func status(homeRoot: String) -> Status {

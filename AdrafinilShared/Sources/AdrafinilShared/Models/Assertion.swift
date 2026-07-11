@@ -121,6 +121,7 @@ public struct DaemonStatus: Codable, Sendable {
     /// an unreadable temperature while the thermal cutout is enabled, an active cutout latch.
     /// The user trusts a closed lid to a working safety net — when part of it is down, say so.
     public var warnings: [String]
+    public var codexLidExtensionStatus: CodexLidExtensionStatus
 
     public init(
         isBlocking: Bool,
@@ -133,6 +134,7 @@ public struct DaemonStatus: Codable, Sendable {
         paused: Bool = false,
         awaySummaryPending: Bool = false,
         warnings: [String] = [],
+        codexLidExtensionStatus: CodexLidExtensionStatus = .disabled,
     ) {
         self.isBlocking = isBlocking
         self.assertions = assertions
@@ -144,6 +146,7 @@ public struct DaemonStatus: Codable, Sendable {
         self.paused = paused
         self.awaySummaryPending = awaySummaryPending
         self.warnings = warnings
+        self.codexLidExtensionStatus = codexLidExtensionStatus
     }
 
     /// Tolerant decode: a status from a build without `warnings` still decodes.
@@ -159,6 +162,10 @@ public struct DaemonStatus: Codable, Sendable {
         self.paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         self.awaySummaryPending = try c.decodeIfPresent(Bool.self, forKey: .awaySummaryPending) ?? false
         self.warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.codexLidExtensionStatus = try c.decodeIfPresent(
+            CodexLidExtensionStatus.self,
+            forKey: .codexLidExtensionStatus,
+        ) ?? .disabled
     }
 }
 

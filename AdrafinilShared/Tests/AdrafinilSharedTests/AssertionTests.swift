@@ -52,6 +52,23 @@ struct AssertionTests {
     }
 
     @Test
+    func `Codex lid extension status roundtrips and missing field defaults disabled`() throws {
+        var status = DaemonStatus(
+            isBlocking: false, assertions: [], lidClosed: false, helperConnected: true,
+            cpuTemperatureCelsius: nil, lastEvent: nil,
+        )
+        status.codexLidExtensionStatus = .unsupported
+        let decoded = try JSONDecoder().decode(DaemonStatus.self, from: JSONEncoder().encode(status))
+        #expect(decoded.codexLidExtensionStatus == .unsupported)
+
+        let legacy = try JSONDecoder().decode(
+            DaemonStatus.self,
+            from: Data(#"{"isBlocking":false,"assertions":[],"lidClosed":false,"helperConnected":true,"paused":false,"awaySummaryPending":false,"warnings":[]}"#.utf8),
+        )
+        #expect(legacy.codexLidExtensionStatus == .disabled)
+    }
+
+    @Test
     func `zero ttl expires at acquisition`() {
         let now = Date()
         let a = Assertion(key: "k", tool: "t", pid: 1, processName: "t", acquiredAt: now, ttl: 0)

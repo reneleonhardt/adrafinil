@@ -245,6 +245,7 @@ struct HookInstallerTests {
         // SessionStart, which a resume skips) and releases on Stop (fires at turn completion, when
         // control returns to the user). Per-turn bracketing, mirroring Claude Code.
         #expect(hooks["UserPromptSubmit"] != nil)
+        #expect(hooks["PostToolUse"] != nil, "tool completion refreshes the active turn's lease")
         #expect(hooks["Stop"] != nil, "Stop fires at turn completion — the release boundary")
         #expect(hooks["SessionStart"] == nil, "SessionStart misses resumed sessions — UserPromptSubmit instead")
         #expect(hooks["SessionEnd"] == nil)
@@ -267,6 +268,14 @@ struct HookInstallerTests {
         #expect(!cmd.contains("CODEX_THREAD_ID"))
         #expect(!cmd.contains("$"))
         #expect(cmd.contains("acquire --tool codex"))
+
+        // PostToolUse omits matcher so every supported tool refreshes the same session-id-keyed hold.
+        let heartbeat = try #require(hooks["PostToolUse"] as? [[String: Any]])
+        let heartbeatGroup = try #require(heartbeat.first)
+        #expect(heartbeatGroup["matcher"] == nil, "omitted matcher covers all supported tools")
+        let heartbeatHandlers = try #require(heartbeatGroup["hooks"] as? [[String: Any]])
+        let heartbeatCmd = try #require(heartbeatHandlers.first?["command"] as? String)
+        #expect(heartbeatCmd == cmd, "heartbeat reuses the idempotent parent acquire command")
 
         // The Stop handler is the symmetric release: same nested shape, no marker key, no env var.
         let stop = try #require(hooks["Stop"] as? [[String: Any]])
@@ -439,6 +448,27 @@ struct HookInstallerTests {
     }
 
     @Test
+    func `codex install missing the heartbeat reads as modified`() throws {
+        let home = try makeFakeHome(detectedDirs: [".codex"])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = home.path + "/.codex/hooks.json"
+
+        try writeJSON([
+            "hooks": [
+                "UserPromptSubmit": [["hooks": [["type": "command", "command": "/usr/local/bin/adrafinil acquire --tool codex"]]]],
+                "Stop": [["hooks": [["type": "command", "command": "/usr/local/bin/adrafinil release --tool codex"]]]],
+                "SubagentStart": [["hooks": [["type": "command", "command": "/usr/local/bin/adrafinil acquire --tool codex --subagent"]]]],
+                "SubagentStop": [["hooks": [["type": "command", "command": "/usr/local/bin/adrafinil release --tool codex --subagent"]]]],
+            ],
+        ], to: path)
+
+        let installer = HookInstaller(cliPath: "/usr/local/bin/adrafinil", homeRoot: home.path)
+        #expect(installer.installState(for: .codex) == .modifiedExternally)
+        _ = try installer.install(for: .codex, dryRun: false)
+        #expect(installer.installState(for: .codex) == .installed)
+    }
+
+    @Test
     func `uninstall codex removes subagent hooks`() throws {
         let home = try makeFakeHome(detectedDirs: [".codex"])
         defer { try? FileManager.default.removeItem(at: home) }
@@ -467,7 +497,7 @@ struct HookInstallerTests {
         // Simulate Codex annotating each of our handlers with a sibling key (as it does on trust).
         var dict = try readJSON(path)
         var hooks = try #require(dict["hooks"] as? [String: Any])
-        for event in ["UserPromptSubmit", "Stop"] {
+        for event in ["UserPromptSubmit", "PostToolUse", "Stop"] {
             var groups = try #require(hooks[event] as? [[String: Any]])
             var handlers = try #require(groups[0]["hooks"] as? [[String: Any]])
             handlers[0]["sibling"] = "keep-\(event)"
@@ -480,7 +510,7 @@ struct HookInstallerTests {
         _ = try installer.install(for: .codex, dryRun: false)
 
         let after = try #require(try readJSON(path)["hooks"] as? [String: Any])
-        for (event, op) in [("UserPromptSubmit", "acquire"), ("Stop", "release")] {
+        for (event, op) in [("UserPromptSubmit", "acquire"), ("PostToolUse", "acquire"), ("Stop", "release")] {
             let groups = try #require(after[event] as? [[String: Any]], "\(event) present")
             #expect(groups.count == 1, "\(event): no duplicate group")
             let handlers = try #require(groups[0]["hooks"] as? [[String: Any]])
@@ -510,6 +540,7 @@ struct HookInstallerTests {
 
         let hooks = try #require(try readJSON(path)["hooks"] as? [String: Any])
         #expect(hooks["UserPromptSubmit"] == nil, "our acquire is gone")
+        #expect(hooks["PostToolUse"] == nil, "our heartbeat is gone")
         // Our Stop handler is gone but the user's own Stop hook survives in its group.
         let stop = try #require(hooks["Stop"] as? [[String: Any]])
         let stopCmds = stop.compactMap { ($0["hooks"] as? [[String: Any]])?.first?["command"] as? String }

@@ -135,13 +135,25 @@ session-scoped with the CPU-idle sweep as their idle backstop.
 
 The daemon maps known agent binary names to their `AgentKind` (`AgentKind.byBinaryName`). A kqueue watcher fires `NOTE_EXIT` on watched PIDs; a periodic sweep (every 30s) catches anything launched between events and re-arms watches. This both force-releases assertions when an owning process dies without firing its end hook, and optionally (off by default) auto-acquires for sniffed agents with no hook installed.
 
-### 3.5 Codex special case
+### 3.5 Codex guarded assertion observer
 
-Verified against Codex 0.135.0 on a real device:
+Codex's experimental `features.prevent_idle_sleep` owns ordinary idle-sleep prevention while a
+turn is active. With Adrafinil's separate advanced setting enabled, the daemon samples macOS power
+assertions and one coherent process table every two seconds. Classification is deliberately narrow:
 
-1. **No session-end hook.** `Stop` fires per *turn*, not at session end, and there's no session-end event. So Adrafinil installs **only** a `SessionStart` → acquire hook and releases on process exit (§3.4). A `Stop` → release would drop the assertion after the first turn.
-2. **Hooks fire only in the interactive TUI — not `codex exec`.** The non-interactive path doesn't engage the hook runtime. So for `codex exec`, capture relies on process-sniffing (the daemon sees the `codex` process and auto-acquires). This makes process-sniffing the recommended capture mode for Codex.
-3. **Hook trust.** Codex won't run a command hook until its exact definition is trusted (hash-based) via `/hooks` in the TUI. Adrafinil can't trust on the user's behalf, so the installer surfaces this.
+Codex Desktop and the Codex CLI read and write the same `~/.codex/config.toml` feature flag. The app
+parses it only for UI guidance; missing or unreadable config is not a runtime gate. An explicitly
+disabled flag produces guidance only when Adrafinil's lid extension is enabled. The actual observed
+power assertion remains authoritative.
+
+1. The assertion must be `PreventUserIdleSystemSleep`, have a stable kernel identifier, and be owned directly by a known Codex CLI executable. Unverified descendants are rejected.
+2. The same key must appear in two successful samples before arming and disappear from two successful samples before release. Read failures never arm or refresh state; ten seconds without a successful sample expires active observations.
+3. Observer-derived assertions have their own origin and are never persisted. Pause, cutouts, force-release, and helper failure clear the extension; force-release suppresses the current kernel keys until they disappear.
+4. The current Desktop shape — `NoIdleSleepAssertion` named `Electron`, owned by ChatGPT with a long-lived Codex app-server child — is diagnostics-only. Even a same-family hook can become stale after a missed Stop event, so Desktop remains unsupported and normal sleep stays enabled.
+
+Codex hook entries are not silently removed, but while this observer mode is enabled they are
+correlation/UI telemetry only and never create blocking state. Background work that outlives a
+turn must hold its own supported assertion or request an explicit TTL-bounded MCP/CLI hold.
 
 ### 3.6 Subagent and resume semantics
 

@@ -62,7 +62,7 @@ public enum CodexAssertionClassifier {
 
             // Only the verified direct-owner shape is enabled. Descendant tools (shells,
             // caffeinate, user commands) need their own lifecycle-tested fingerprint first.
-            let directCodexFamily = isCodexProcess(owner)
+            let directCodexFamily = isCodexProcess(owner) && !owner.arguments.contains("app-server")
             // Generic ChatGPT/Codex Desktop `Electron` assertions are deliberately unsupported:
             // the app-server PID is long-lived, so a missed hook release cannot prove a hook is
             // still current. Enabling that shape would turn one stale hook into an indefinite hold.
@@ -75,6 +75,26 @@ public enum CodexAssertionClassifier {
             ))
         }
         return result
+    }
+
+    /// Detects the known Desktop shape for diagnostics only. It is never returned by `classify`:
+    /// the generic Electron assertion cannot safely identify a particular Codex turn.
+    public static func hasUnsupportedDesktopFingerprint(
+        assertions: [PowerAssertionRecord],
+        processes: [ProcessSnapshot],
+    ) -> Bool {
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        return assertions.contains { assertion in
+            guard assertion.type == "NoIdleSleepAssertion", assertion.name == "Electron",
+                  let owner = byPID[assertion.ownerPID] else { return false }
+            let path = owner.executablePath.lowercased()
+            guard path.contains("/chatgpt.app/contents/macos/chatgpt")
+                || path.contains("/codex.app/contents/macos/codex") else { return false }
+            return processes.contains { process in
+                isCodexProcess(process) && process.arguments.contains("app-server")
+                    && ancestorChain(from: process.pid, in: byPID).contains(where: { $0.pid == owner.pid })
+            }
+        }
     }
 
     private static func isCodexProcess(_ process: ProcessSnapshot) -> Bool {

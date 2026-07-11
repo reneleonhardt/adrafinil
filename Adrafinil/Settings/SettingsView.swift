@@ -655,6 +655,18 @@ struct SafetySettingsTab: View {
             } footer: {
                 Text("When an agent runs a shell command in the background — a long build or test run it keeps going after replying — this keeps your Mac awake for it. There's no signal when such a command finishes, so the hold lasts up to your longest-hold limit above (even if the task itself goes quiet, like a “tail -f”) and then ends on its own. Works with Claude Code. Off by default.")
             }
+            if device.hasLid {
+                Section {
+                    Toggle(
+                        "Extend verified Codex work across lid close",
+                        isOn: $settings.codexClosedLidExtensionEnabled,
+                    )
+                } header: {
+                    Text("Experimental Codex support")
+                } footer: {
+                    Text("Uses Codex's own live idle-sleep assertion as the source of truth. Currently supports assertions owned directly by Codex CLI. Codex Desktop's generic Electron assertion cannot identify an active task safely, so it remains unsupported and your Mac sleeps normally. Requires Codex's “Prevent sleep while running” feature. Off by default.")
+                }
+            }
         }
         .formStyle(.grouped)
     }

@@ -147,11 +147,12 @@ struct CodexHookModelTests {
     // MARK: - Tests
 
     @Test
-    func `our installed config parses under codex's strict model and routes both events`() throws {
+    func `our installed config parses under codex's strict model and routes turn events`() throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let file = try install(home) // throws if our output violates the model (e.g. a stray top-level key)
         #expect(!file.hooks.groups(for: "UserPromptSubmit").isEmpty, "acquire must route on prompt submit")
+        #expect(!file.hooks.groups(for: "PostToolUse").isEmpty, "heartbeat must route after tool use")
         #expect(!file.hooks.groups(for: "Stop").isEmpty, "release must route on turn end")
     }
 
@@ -164,8 +165,10 @@ struct CodexHookModelTests {
 
         // UserPromptSubmit (turn begins) → acquire; Stop (turn completes) → release, same key.
         let acquire = dispatch(file, event: "UserPromptSubmit", sessionId: sid)
+        let heartbeat = dispatch(file, event: "PostToolUse", sessionId: sid)
         let release = dispatch(file, event: "Stop", sessionId: sid)
         #expect(acquire == [Op(op: "acquire", key: "codex:\(sid)")])
+        #expect(heartbeat == acquire, "idempotent acquire refreshes the parent turn's existing key")
         #expect(release == [Op(op: "release", key: "codex:\(sid)")])
         #expect(acquire.first?.key == release.first?.key, "release must target exactly the acquired key")
     }

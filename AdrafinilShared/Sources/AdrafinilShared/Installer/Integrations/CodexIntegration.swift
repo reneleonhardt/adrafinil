@@ -1,7 +1,7 @@
 import Foundation
 
-/// Codex: `~/.codex/hooks.json`, `UserPromptSubmit` → acquire, `Stop` → release (verified against
-/// codex-rs source and on-device against npm `@openai/codex`):
+/// Codex: `~/.codex/hooks.json`, `UserPromptSubmit` → acquire, `PostToolUse` → refresh, `Stop` →
+/// release (verified against codex-rs source and on-device against npm `@openai/codex`):
 ///
 /// 1. **Nested matcher-group config shape.** Codex copied Claude Code's hook *event* model
 ///    (SessionStart, UserPromptSubmit, PreToolUse, Stop, …), stdin payload, *and* its nested
@@ -21,21 +21,25 @@ import Foundation
 ///    CPU-idle sweep to notice the tree went quiet. The sweep + process-exit watcher remain as
 ///    backstops for the one turn-end that fires no `Stop` — an Esc-interrupt, whose abort
 ///    short-circuits the stop hooks — and for installs the daemon can't process-watch.
-/// 4. **Hooks only fire in the interactive TUI — not `codex exec`.** The non-interactive path doesn't
+/// 4. **`PostToolUse` refreshes the active turn.** Long remote model or sub-agent waits can leave the
+///    Codex process CPU-idle beyond the daemon's stale-session threshold. `PostToolUse` carries the
+///    parent `session_id`; repeating the same idempotent acquire refreshes that hold after every tool
+///    completion. Omitting `matcher` covers every supported tool.
+/// 5. **Hooks only fire in the interactive TUI — not `codex exec`.** The non-interactive path doesn't
 ///    engage the hook runtime at all (confirmed: `codex exec` ignores `hooks.json` entirely), so for
 ///    `codex exec` capture relies on the daemon's process-sniffing — it sees the `codex` process and
 ///    auto-acquires, with the same exit release.
-/// 5. **Hook trust.** Codex won't run a command hook until it's trusted — the user runs `/hooks` in
+/// 6. **Hook trust.** Codex won't run a command hook until it's trusted — the user runs `/hooks` in
 ///    the TUI and Codex stamps a `trusted_hash` into `config.toml` keyed per handler by its position
 ///    and command. Adrafinil can't trust on the user's behalf, so the installer surfaces that step,
 ///    and re-install leaves an already-correct handler in place so the trust hash keeps matching.
-///    Each event is trusted independently, so the `Stop` handler is a single extra one-time approval.
+///    Each newly managed event therefore needs its own one-time approval.
 ///
 /// Codex exposes no session-id env var (it has `CODEX_THREAD_ID`, not `CODEX_SESSION_ID`, and
 /// documents only the stdin field), so both commands carry no positional key — the CLI reads
 /// `session_id` from stdin for acquire and release alike.
 ///
-/// 6. **Sub-agents.** Codex emits `SubagentStart`/`SubagentStop` for spawned sub-agents, carrying the
+/// 7. **Sub-agents.** Codex emits `SubagentStart`/`SubagentStop` for spawned sub-agents, carrying the
 ///    parent's `session_id` and the sub-agent's own thread id in a separate `agent_id` field
 ///    (codex-rs `hooks/src/schema.rs`, `Subagent*CommandInput`). A backgrounded sub-agent outlives
 ///    the parent turn's `Stop`, so those two hooks use the `--subagent` acquire/release, which key on
@@ -71,10 +75,11 @@ struct CodexIntegration: AgentIntegration {
             releaseEvent: "Stop",
             releaseCommand: ctx.hookCommand("release", tool: agent.rawValue),
             obsoleteEvents: ["SessionStart"],
-            // Sub-agent hooks: a backgrounded sub-agent outlives the parent turn's `Stop`, so these
-            // key on the sub-agent's own `agent_id` (via `--subagent`) — a distinct hold released only
-            // by its own `SubagentStop`. Each is a separate one-time `/hooks` trust approval.
+            // The heartbeat repeats the parent acquire, refreshing its session-id-keyed hold. A
+            // backgrounded sub-agent instead keys on its own `agent_id` (via `--subagent`) until its
+            // `SubagentStop`. Each is a separate one-time `/hooks` trust approval.
             extraHandlers: [
+                ("PostToolUse", ctx.hookCommand("acquire", tool: agent.rawValue)),
                 ("SubagentStart", ctx.hookCommand("acquire", tool: agent.rawValue, subagent: true)),
                 ("SubagentStop", ctx.hookCommand("release", tool: agent.rawValue, subagent: true)),
             ],

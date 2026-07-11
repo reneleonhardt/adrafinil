@@ -124,6 +124,21 @@ open-but-idle session at the prompt lets it sleep normally.
 
 The daemon refcounts by session key and asks the helper to block sleep while the count is non-zero.
 
+Codex has an additional opt-in path under Settings → Safety. Enable **Prevent sleep while running**
+in Codex first (`features.prevent_idle_sleep = true`). Codex Desktop and the Codex CLI share this
+single setting in `~/.codex/config.toml`; it is not configured independently per app. Adrafinil can then observe a live
+`PreventUserIdleSystemSleep` assertion owned directly by the Codex CLI and extend that work across
+lid close. It requires two consecutive observations before arming, removes the extension after two
+absences, and expires stale observations after ten seconds of read failures. Codex hooks never
+create a block in this mode. Codex Desktop currently exposes only a generic ChatGPT-owned
+`NoIdleSleepAssertion` named `Electron`; Adrafinil reports that shape as unsupported and leaves
+normal sleep enabled rather than risk a false positive.
+
+When lid extension is enabled, the menu warns if Codex sleep prevention is explicitly off. Missing
+or unreadable config produces no speculative error because the guarded runtime relies on the actual
+macOS power assertion. With lid extension switched off, existing hook and manual-hold behavior is
+unchanged regardless of this Codex setting.
+
 An agent can also keep the Mac awake for a background task that outlives its reply (a long build or
 deploy) with a time-boxed **hold** — either by calling `adrafinil hold` directly or, for MCP-capable
 agents, through the bundled MCP tool that `adrafinil mcp` serves:

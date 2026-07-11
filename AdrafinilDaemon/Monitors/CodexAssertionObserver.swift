@@ -7,6 +7,8 @@ import Foundation
 final class CodexAssertionObserver {
     var hookPIDSource: (() async -> Set<pid_t>)?
     var onActiveChange: ((Set<ObservedCodexAssertion>) -> Void)?
+    var onStatusChange: ((CodexLidExtensionStatus) -> Void)?
+    private(set) var status: CodexLidExtensionStatus = .idle
 
     private var timer: Timer?
     private var reconciler = CodexObservationReconciler()
@@ -36,10 +38,13 @@ final class CodexAssertionObserver {
         latestObserved = []
         suppressedKeys = []
         suppressNextSuccessfulSnapshot = false
+        setStatus(.idle)
         if !lastReported.isEmpty {
             lastReported = []
             onActiveChange?([])
         }
+        setStatus(.idle)
+        setStatus(.idle)
     }
 
     /// Clears the current extension and suppresses the same live kernel assertions until they
@@ -63,24 +68,32 @@ final class CodexAssertionObserver {
         isSampling = true
         let sampleGeneration = generation
         defer {
-            if generation == sampleGeneration { isSampling = false }
+            if generation == sampleGeneration {
+                isSampling = false
+            }
         }
         let hookPIDs = await hookPIDSource?() ?? []
-        let sample = await Task.detached(priority: .utility) {
+        let read = await Task.detached(priority: .utility) {
             guard case let .success(assertions) = PowerAssertionReader.records(),
                   let processes = ProcessResolver.processSnapshot() else {
-                return CodexObservationSample.failure
+                return (CodexObservationSample.failure, false)
             }
-            return CodexObservationSample.success(CodexAssertionClassifier.classify(
+            let observed = CodexAssertionClassifier.classify(
                 assertions: assertions,
                 processes: processes,
                 hookPIDs: hookPIDs,
-            ))
+            )
+            return (
+                CodexObservationSample.success(observed),
+                CodexAssertionClassifier.hasUnsupportedDesktopFingerprint(
+                    assertions: assertions, processes: processes,
+                ),
+            )
         }.value
 
         guard generation == sampleGeneration, timer != nil else { return }
         let eligibleSample: CodexObservationSample
-        switch sample {
+        switch read.0 {
         case let .success(observed):
             latestObserved = observed
             if suppressNextSuccessfulSnapshot {
@@ -93,8 +106,30 @@ final class CodexAssertionObserver {
             eligibleSample = .failure
         }
         let active = reconciler.consume(eligibleSample, at: Date())
+        if !active.isEmpty {
+            setStatus(.armed)
+        } else {
+            switch eligibleSample {
+            case let .success(eligible):
+                if !eligible.isEmpty {
+                    setStatus(.arming)
+                } else {
+                    setStatus(read.1 ? .unsupported : .idle)
+                }
+            case .failure:
+                if status == .armed || status == .arming {
+                    setStatus(.idle)
+                }
+            }
+        }
         guard active != lastReported else { return }
         lastReported = active
         onActiveChange?(active)
+    }
+
+    private func setStatus(_ newStatus: CodexLidExtensionStatus) {
+        guard newStatus != status else { return }
+        status = newStatus
+        onStatusChange?(newStatus)
     }
 }

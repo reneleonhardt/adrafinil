@@ -80,6 +80,15 @@ struct MenuPopover: View {
                 } else if let live {
                     statusCard(live, state: hero, now: now).transition(.popoverSection)
 
+                    if live.codexLidExtensionStatus != .disabled {
+                        codexLidExtensionCard(live.codexLidExtensionStatus).transition(.popoverSection)
+                    }
+
+                    if live.codexLidExtensionStatus != .disabled,
+                       status.codexSleepPreventionStatus == .disabled {
+                        codexSleepPreventionWarning.transition(.popoverSection)
+                    }
+
                     // The cutout state is a transient 30 s banner — no action belongs under it.
                     if hero != .cutout {
                         actionArea(state: hero).transition(.popoverSection)
@@ -133,7 +142,7 @@ struct MenuPopover: View {
     /// many rows the agent list has. Excludes `now`, so the 5-second tick doesn't trigger animation.
     /// Excludes `confirmingQuit` too — the confirmation is now an overlay that doesn't resize the panel.
     private func layoutSignature(_ live: DaemonStatus?, _ hero: HeroState) -> String {
-        "\(pickingDuration)|\(customMode)|\(status.serviceState)|\(status.repairPhase)|\(status.lastError != nil)|\(hero)|\(live?.assertions.count ?? -1)|\(status.driftedAgents.count)|\(live?.warnings.count ?? 0)|\(status.codexNeedsTrust)|\(status.updateCheck.availableVersion ?? "")"
+        "\(pickingDuration)|\(customMode)|\(status.serviceState)|\(status.repairPhase)|\(status.lastError != nil)|\(hero)|\(live?.assertions.count ?? -1)|\(live?.codexLidExtensionStatus.rawValue ?? "")|\(status.driftedAgents.count)|\(live?.warnings.count ?? 0)|\(status.codexNeedsTrust)|\(status.updateCheck.availableVersion ?? "")"
     }
 
     /// The daemon snapshot with TTL-expired holds dropped, so a hold disappears the instant its
@@ -174,13 +183,20 @@ struct MenuPopover: View {
             (
                 .secondary,
                 "Sleeping normally",
-                device.hasLid
-                    ? "No agents active — close the lid and your Mac sleeps"
-                    : "No agents active — your Mac sleeps when idle",
+                status.detectedAgents.isEmpty
+                    ? (device.hasLid ? "Close the lid and your Mac sleeps" : "Your Mac sleeps when idle")
+                    : agentSummary(status.detectedAgents) + " not working",
                 true,
             )
         case .paused:
-            (.secondary, "Paused", "Agents can't keep your Mac awake until you resume", false)
+            (
+                .secondary,
+                "Paused",
+                status.detectedAgents.isEmpty
+                    ? "Agents can't keep your Mac awake until you resume"
+                    : agentSummary(status.detectedAgents) + " can't keep your Mac awake until you resume",
+                false,
+            )
         }
         return heroCard(tint: tint, title: title, subtitle: subtitle, dimmed: dimmed) {
             if state == .cutout {
@@ -208,15 +224,39 @@ struct MenuPopover: View {
         }
     }
 
-    /// Describes what's keeping the Mac awake, distinguishing live agents from deliberate holds
-    /// (e.g. "2 agents working · 1 hold").
+    /// Fold by agent family: Codex Desktop may expose internal subagent assertions that are not
+    /// user-visible task cardinality, so reporting their raw count would be misleading.
     private func awakeSubtitle(_ s: DaemonStatus) -> String {
         let holds = s.assertions.count(where: { $0.origin == .manual })
-        let agents = s.assertions.count - holds
         var parts: [String] = []
-        if agents > 0 { parts.append("\(agents) \(agents == 1 ? "agent" : "agents") working") }
-        if holds > 0 { parts.append("\(holds) \(holds == 1 ? "hold" : "holds")") }
+        if s.assertions.contains(where: { $0.origin != .manual }) {
+            parts.append(agentSummary(activeAgents(in: s)) + " working")
+        }
+        if holds > 0 {
+            parts.append("\(holds) \(holds == 1 ? "hold" : "holds")")
+        }
         return parts.isEmpty ? "Your Mac will stay awake" : parts.joined(separator: " · ")
+    }
+
+    private func activeAgents(in status: DaemonStatus) -> [AgentKind] {
+        var seen: Set<String> = []
+        return status.assertions.compactMap { assertion in
+            guard assertion.origin != .manual,
+                  seen.insert(assertion.tool).inserted else { return nil }
+            return AgentKind(rawValue: assertion.tool)
+        }
+    }
+
+    private func agentSummary(_ agents: [AgentKind]) -> String {
+        let names = agents.map { agent in
+            agent == .claudeCode ? "Claude" : agent.displayName
+        }
+        switch names.count {
+        case 0: return "Agent"
+        case 1: return names[0]
+        case 2: return names.joined(separator: " and ")
+        default: return names.dropLast().joined(separator: ", ") + ", and " + names.last!
+        }
     }
 
     private func heroCard(
@@ -228,7 +268,7 @@ struct MenuPopover: View {
                 .frame(width: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(.body, design: .rounded).weight(.semibold))
-                // Always reserve two lines so a one-line subtitle (e.g. "3 agents working") and a
+                // Always reserve two lines so a one-line subtitle (e.g. "3 sessions active") and a
                 // two-line one (e.g. the paused state's "Agents won't keep your Mac awake …") give
                 // the card the same height — the pause/resume button below then stays put across
                 // states instead of jumping.
@@ -430,6 +470,15 @@ struct MenuPopover: View {
                 AssertionRow(assertion: a, now: now) {
                     Task { await status.releaseAssertion(key: a.key) }
                 }
+            }
+            if assertions.contains(where: { $0.origin != .manual && $0.tool == AgentKind.codex.rawValue }) {
+                Divider().padding(.horizontal, Theme.Space.md)
+                Text("Full duration: Codex “Working for…”")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Theme.Space.md)
+                    .padding(.vertical, Theme.Space.sm)
             }
         }
         .padding(.vertical, Theme.Space.xs)
@@ -1018,17 +1067,24 @@ struct AssertionRow: View {
 
     /// A hold shows the time left at minute granularity (`1h 59m`, `23m`, `<1m`) — the same word style
     /// as an agent's elapsed time, not a `1:59:59` clock; it ticks on the popover's coarse TimelineView
-    /// (a per-second countdown would be noise at minute resolution). A live agent shows how long it's
-    /// been working.
+    /// (a per-second countdown would be noise at minute resolution). A live session shows how long
+    /// Adrafinil has tracked it.
     private var trailingText: String {
-        if isHold, let exp = assertion.expiresAt {
+        if isHold {
+            guard let exp = assertion.expiresAt else {
+                return now.timeIntervalSince(assertion.acquiredAt).compactDurationString
+            }
             let remaining = max(0, Int(exp.timeIntervalSince(now)))
             let hours = remaining / 3_600, minutes = (remaining % 3_600) / 60
-            if hours > 0 { return "\(hours)h \(minutes)m" }
-            if minutes > 0 { return "\(minutes)m" }
+            if hours > 0 {
+                return "\(hours)h \(minutes)m"
+            }
+            if minutes > 0 {
+                return "\(minutes)m"
+            }
             return "<1m"
         }
-        return now.timeIntervalSince(assertion.acquiredAt).compactDurationString
+        return "Tracked for \(now.timeIntervalSince(assertion.acquiredAt).compactDurationString)"
     }
 
     var body: some View {
@@ -1040,8 +1096,10 @@ struct AssertionRow: View {
                 Text(displayTool).font(.toolName)
                 Spacer()
                 Text(trailingText)
+                    .lineLimit(1)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .layoutPriority(1)
                 if isHold, let onRelease {
                     Button(action: onRelease) {
                         Image(systemName: "xmark.circle.fill")

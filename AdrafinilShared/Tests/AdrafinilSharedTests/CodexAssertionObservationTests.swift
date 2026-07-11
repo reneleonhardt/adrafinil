@@ -52,6 +52,21 @@ struct CodexAssertionObservationTests {
     }
 
     @Test
+    func `long-lived Codex app server owner is rejected`() {
+        let observed = CodexAssertionClassifier.classify(
+            assertions: [assertion(pid: 100)],
+            processes: [process(
+                100,
+                path: "/Applications/Codex.app/Contents/Resources/codex",
+                arguments: ["codex", "app-server"],
+            )],
+            hookPIDs: [],
+        )
+
+        #expect(observed.isEmpty)
+    }
+
+    @Test
     func `generic ChatGPT Electron assertion is rejected even with same-family hook`() {
         let assertion = assertion(pid: 100, type: "NoIdleSleepAssertion", name: "Electron")
         let processes = [
@@ -67,6 +82,9 @@ struct CodexAssertionObservationTests {
         #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: []).isEmpty)
         #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: [200]).isEmpty)
         #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: [999]).isEmpty)
+        #expect(CodexAssertionClassifier.hasUnsupportedDesktopFingerprint(
+            assertions: [assertion], processes: processes,
+        ))
     }
 
     @Test

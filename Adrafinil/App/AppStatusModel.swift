@@ -47,10 +47,15 @@ final class AppStatusModel {
     /// agent. Recomputed by `refreshAgentHealth()` when the popover opens.
     var driftedAgents: [AgentKind] = []
 
+    /// Agents detected from their config or executable, used for folded idle copy when none works.
+    var detectedAgents: [AgentKind] = []
+
     /// Codex hook-trust status when Codex is connected (`nil` otherwise). Codex won't fire a hook until
     /// the user trusts it via `/hooks`, so a connected-but-untrusted Codex silently never keeps the Mac
     /// awake. Recomputed by `refreshAgentHealth()`. See `CodexHookTrust`.
     var codexTrustStatus: CodexHookTrust.Status?
+    /// Shared Codex Desktop/CLI setting. Guidance only; runtime observation remains authoritative.
+    var codexSleepPreventionStatus: CodexSleepPrevention.Status = .unknown
 
     /// Notify-only update check, owned here so the menu-bar icon and popover can surface an available
     /// update as an attention reason (the Settings tab drives a manual check separately).
@@ -359,12 +364,16 @@ final class AppStatusModel {
             if debugOwnsAttention { return }
         #endif
         let detected = agentHooks.detectedAgents()
+        detectedAgents = detected
         driftedAgents = detected.filter { agentHooks.installState(for: $0) == .modifiedExternally }
         // Trust only matters once Codex's hooks are actually installed — a drifted/absent Codex is
         // covered by the drift card / connect toggle, and trust is moot until it's reconnected.
         codexTrustStatus = detected.contains(.codex) && agentHooks.installState(for: .codex) == .installed
             ? agentHooks.codexTrustStatus()
             : nil
+        codexSleepPreventionStatus = detected.contains(.codex)
+            ? agentHooks.codexSleepPreventionStatus()
+            : .unknown
     }
 
     func forceReleaseAll() async {

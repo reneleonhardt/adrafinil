@@ -17,6 +17,7 @@ protocol AgentHooksProviding {
     /// per-handler `/hooks` approval). Best-effort, read from `~/.codex/config.toml`. Only meaningful
     /// for Codex; callers gate on `kind == .codex`.
     func codexTrustStatus() -> CodexHookTrust.Status
+    func codexSleepPreventionStatus() -> CodexSleepPrevention.Status
 
     // MCP server registration — a separate capability from hooks. Hooks track when an agent works;
     // the MCP server lets it deliberately hold sleep past its turn. Only verified agents support it.
@@ -60,6 +61,10 @@ struct LiveAgentHooksProvider: AgentHooksProviding {
 
     func codexTrustStatus() -> CodexHookTrust.Status {
         CodexHookTrust.status(homeRoot: NSHomeDirectory())
+    }
+
+    func codexSleepPreventionStatus() -> CodexSleepPrevention.Status {
+        CodexSleepPrevention.status(homeRoot: NSHomeDirectory())
     }
 
     func mcpSupported(for kind: AgentKind) -> Bool {
@@ -147,6 +152,10 @@ struct LiveAgentHooksProvider: AgentHooksProviding {
 
         func codexTrustStatus() -> CodexHookTrust.Status {
             codexTrust
+        }
+
+        func codexSleepPreventionStatus() -> CodexSleepPrevention.Status {
+            .enabled
         }
 
         func mcpSupported(for kind: AgentKind) -> Bool {
