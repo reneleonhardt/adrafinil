@@ -90,6 +90,11 @@ final class IdleMonitor {
         // One system-wide read per sweep: the PIDs currently asserting "keep the system awake".
         // Scoped per-assertion to the owning agent's tree below (a global check would always be true).
         let wakePIDs = PowerAssertionReader.pidsPreventingSystemSleep()
+        // Resolve the owner shape once per PID for this sweep. Codex Desktop's long-lived
+        // `app-server` multiplexes independent task keys, so its aggregate CPU/wake activity must
+        // not refresh stale siblings. A direct Codex CLI process has no `app-server` argument and
+        // retains the normal process-tree activity policy.
+        var multiplexedPIDs: [pid_t: Bool] = [:]
         let releases = evaluator.evaluate(
             assertions: assertions,
             now: Date(),
@@ -97,6 +102,14 @@ final class IdleMonitor {
             pidAlive: { self.pidExists($0) },
             cpuTime: { self.cpuTimeTree(rootPID: $0) },
             treeHoldsWakeAssertion: { self.treeContains(rootPID: $0, anyOf: wakePIDs) },
+            pidMultiplexesSessions: { pid in
+                if let cached = multiplexedPIDs[pid] {
+                    return cached
+                }
+                let multiplexed = ProcessResolver.arguments(of: pid)?.dropFirst().contains("app-server") == true
+                multiplexedPIDs[pid] = multiplexed
+                return multiplexed
+            },
         )
         // Prune bookkeeping for PIDs that no longer back a live assertion — bound the per-PID maps
         // on this always-on daemon and stop a recycled PID inheriting a vanished process's baseline.

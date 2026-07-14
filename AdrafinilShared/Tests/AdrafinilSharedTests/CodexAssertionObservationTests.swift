@@ -38,6 +38,28 @@ struct CodexAssertionObservationTests {
     }
 
     @Test
+    func `direct Codex CLI assertion with an unverified name is rejected`() {
+        let observed = CodexAssertionClassifier.classify(
+            assertions: [assertion(pid: 100, name: "unverified assertion")],
+            processes: [process(100, path: "/opt/homebrew/bin/codex", arguments: ["codex"])],
+            hookPIDs: [],
+        )
+
+        #expect(observed.isEmpty)
+    }
+
+    @Test
+    func `direct Codex CLI assertion with unresolved arguments is rejected`() {
+        let observed = CodexAssertionClassifier.classify(
+            assertions: [assertion(pid: 100)],
+            processes: [process(100, path: "/opt/homebrew/bin/codex")],
+            hookPIDs: [],
+        )
+
+        #expect(observed.isEmpty)
+    }
+
+    @Test
     func `unverified assertion-owning child of Codex is rejected`() {
         let observed = CodexAssertionClassifier.classify(
             assertions: [assertion(pid: 101, name: "caffeinate command-line tool")],
@@ -67,7 +89,37 @@ struct CodexAssertionObservationTests {
     }
 
     @Test
-    func `generic ChatGPT Electron assertion is rejected even with same-family hook`() {
+    func `supported ChatGPT Desktop assertions produce one aggregate observation without hooks`() {
+        let assertions = [
+            assertion(pid: 100, type: "NoIdleSleepAssertion", name: "Electron"),
+            assertion(pid: 100, id: "43", type: "NoIdleSleepAssertion", name: "Electron"),
+        ]
+        let processes = [
+            process(100, path: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            process(
+                200,
+                parent: 100,
+                path: "/Applications/ChatGPT.app/Contents/Resources/codex",
+                arguments: ["codex", "app-server"],
+            ),
+        ]
+
+        #expect(CodexAssertionClassifier.classify(
+            assertions: assertions,
+            processes: processes,
+            hookPIDs: [],
+            supportedDesktopOwnerPIDs: [100],
+        ) == [
+            ObservedCodexAssertion(
+                key: "observed:codex-desktop:100",
+                ownerPID: 100,
+                processName: "Codex Desktop",
+            ),
+        ])
+    }
+
+    @Test
+    func `active Desktop hook suppresses aggregate fallback`() {
         let assertion = assertion(pid: 100, type: "NoIdleSleepAssertion", name: "Electron")
         let processes = [
             process(100, path: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
@@ -79,12 +131,103 @@ struct CodexAssertionObservationTests {
             ),
         ]
 
-        #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: []).isEmpty)
-        #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: [200]).isEmpty)
-        #expect(CodexAssertionClassifier.classify(assertions: [assertion], processes: processes, hookPIDs: [999]).isEmpty)
+        #expect(CodexAssertionClassifier.classify(
+            assertions: [assertion],
+            processes: processes,
+            hookPIDs: [200],
+            supportedDesktopOwnerPIDs: [100],
+        ).isEmpty)
+    }
+
+    @Test
+    func `unverified ChatGPT Desktop assertion remains rejected`() {
+        let assertion = assertion(pid: 100, type: "NoIdleSleepAssertion", name: "Electron")
+        let processes = [
+            process(100, path: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            process(
+                200,
+                parent: 100,
+                path: "/Applications/ChatGPT.app/Contents/Resources/codex",
+                arguments: ["codex", "app-server"],
+            ),
+        ]
+
+        #expect(CodexAssertionClassifier.classify(
+            assertions: [assertion],
+            processes: processes,
+            hookPIDs: [],
+            supportedDesktopOwnerPIDs: [],
+        ).isEmpty)
         #expect(CodexAssertionClassifier.hasUnsupportedDesktopFingerprint(
             assertions: [assertion], processes: processes,
         ))
+    }
+
+    @Test
+    func `only the verified ChatGPT Desktop build enables aggregate observation`() {
+        #expect(CodexAssertionClassifier.isSupportedDesktopBuild(
+            bundleIdentifier: "com.openai.codex", version: "26.707.72221", build: "5307",
+        ))
+        #expect(!CodexAssertionClassifier.isSupportedDesktopBuild(
+            bundleIdentifier: "com.openai.chatgpt", version: "26.707.72221", build: "5307",
+        ))
+        #expect(!CodexAssertionClassifier.isSupportedDesktopBuild(
+            bundleIdentifier: "com.openai.codex", version: "26.707.72222", build: "5307",
+        ))
+        #expect(!CodexAssertionClassifier.isSupportedDesktopBuild(
+            bundleIdentifier: "com.openai.codex", version: "26.707.72221", build: "5308",
+        ))
+    }
+
+    @Test
+    func `supported owner PID cannot enable a ChatGPT path outside Applications`() {
+        let assertion = assertion(pid: 100, type: "NoIdleSleepAssertion", name: "Electron")
+        let processes = [
+            process(100, path: "/tmp/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            process(
+                200,
+                parent: 100,
+                path: "/tmp/ChatGPT.app/Contents/Resources/codex",
+                arguments: ["codex", "app-server"],
+            ),
+        ]
+
+        #expect(CodexAssertionClassifier.classify(
+            assertions: [assertion],
+            processes: processes,
+            hookPIDs: [],
+            supportedDesktopOwnerPIDs: [100],
+        ).isEmpty)
+    }
+
+    @Test
+    func `supported CLI and Desktop observations coexist`() {
+        let cliAssertion = assertion(pid: 100)
+        let desktopAssertion = assertion(pid: 200, id: "84", type: "NoIdleSleepAssertion", name: "Electron")
+        let processes = [
+            process(100, path: "/opt/homebrew/bin/codex", arguments: ["codex"]),
+            process(200, path: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            process(
+                201,
+                parent: 200,
+                path: "/Applications/ChatGPT.app/Contents/Resources/codex",
+                arguments: ["codex", "app-server"],
+            ),
+        ]
+
+        #expect(CodexAssertionClassifier.classify(
+            assertions: [cliAssertion, desktopAssertion],
+            processes: processes,
+            hookPIDs: [],
+            supportedDesktopOwnerPIDs: [200],
+        ) == [
+            ObservedCodexAssertion(key: "observed:codex:100:42", ownerPID: 100, processName: "codex"),
+            ObservedCodexAssertion(
+                key: "observed:codex-desktop:200",
+                ownerPID: 200,
+                processName: "Codex Desktop",
+            ),
+        ])
     }
 
     @Test
@@ -159,5 +302,22 @@ struct CodexAssertionObservationTests {
         _ = reconciler.consume(.success([observed]), at: t0.addingTimeInterval(2))
         #expect(reconciler.consume(.failure, at: t0.addingTimeInterval(9)) == [observed])
         #expect(reconciler.consume(.failure, at: t0.addingTimeInterval(12)).isEmpty)
+    }
+
+    @Test
+    func `sample watchdog fails closed without overlapping reads or accepting stale completion`() {
+        var watchdog = CodexObservationSampleWatchdog()
+
+        guard let stalled = watchdog.begin() else {
+            Issue.record("Expected the first sample to start")
+            return
+        }
+        #expect(watchdog.begin() == nil)
+
+        #expect(watchdog.markTimedOut(stalled) == true)
+        #expect(watchdog.begin() == nil)
+        #expect(watchdog.complete(stalled) == false)
+
+        #expect(watchdog.begin() != nil)
     }
 }

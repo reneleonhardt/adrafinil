@@ -83,6 +83,9 @@ public final class IdleReleaseEvaluator {
     ///     with idle CPU — this keeps a hold alive through server-side *thinking*, where the local
     ///     process is near-idle but the agent has declared it's working. Defaults to always-false so
     ///     callers that don't probe assertions (and the unit tests) keep the pure CPU-rate behavior.
+    ///   - pidMultiplexesSessions: whether one long-lived owner process multiplexes independent
+    ///     sessions. Its process-wide CPU and wake assertion cannot prove that any particular hook
+    ///     key is still active, so Codex Desktop keys expire from their own lifecycle heartbeat.
     public func evaluate(
         assertions: [Assertion],
         now: Date,
@@ -90,6 +93,7 @@ public final class IdleReleaseEvaluator {
         pidAlive: (pid_t) -> Bool,
         cpuTime: (pid_t) -> TimeInterval?,
         treeHoldsWakeAssertion: (pid_t) -> Bool = { _ in false },
+        pidMultiplexesSessions: (pid_t) -> Bool = { _ in false },
     ) -> [Release] {
         var releases: [Release] = []
         let maxAge = config.maxAssertionAgeHours * 3_600
@@ -103,6 +107,22 @@ public final class IdleReleaseEvaluator {
             // Dead process → release.
             if a.pid > 0, !pidAlive(a.pid) {
                 releases.append(Release(key: a.key, reason: .deadProcess))
+                continue
+            }
+            // Codex Desktop's app-server is one long-lived process shared by every Desktop task.
+            // Activity from one task therefore makes every stale sibling key look busy when judged
+            // by PID-wide CPU or wake assertions. For this positively identified multiplexed owner,
+            // trust only the key's own acquire/PostToolUse lifecycle heartbeat. This deliberately
+            // fails closed after the idle window when Desktop activity cannot be proven. Direct
+            // Codex CLI processes keep the existing process-tree semantics because they are not
+            // app-server owners.
+            if config.enabled,
+               a.origin == .hook,
+               a.tool == AgentKind.codex.rawValue,
+               a.pid > 0,
+               pidMultiplexesSessions(a.pid),
+               now.timeIntervalSince(a.lastActivityAt) > config.idleThresholdSeconds {
+                releases.append(Release(key: a.key, reason: .cpuIdle))
                 continue
             }
             // CPU-rate idle check (user-tunable policy — only when enabled). Manual holds are exempt:

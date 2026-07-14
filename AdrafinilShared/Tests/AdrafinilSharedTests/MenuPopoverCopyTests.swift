@@ -26,6 +26,13 @@ struct MenuPopoverCopyTests {
     }
 
     @Test
+    func `aggregate Desktop fallback does not present a session row or duration`() throws {
+        let source = try source
+        #expect(source.contains("visibleAssertions = live.assertions.filter { !isAggregateDesktopObservation($0) }"))
+        #expect(source.contains("assertion.isAggregateCodexDesktopObservation"))
+    }
+
+    @Test
     func `Codex sleep setting copy has no unactionable unreadable state`() throws {
         let source = try source
         #expect(source.contains("Enable ‘Prevent sleep while running’ in Codex to use lid extension."))

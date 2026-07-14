@@ -43,8 +43,8 @@ public struct AdrafinilSettings: Codable, Sendable, Equatable {
     public var processSniffingEnabled: Bool = true
     public var autoAcquireForKnownAgents: Bool = false
 
-    /// Experimental: extend positively identified live Codex power assertions across lid close.
-    /// Off by default; unsupported or ambiguous assertions always fail open to normal sleep.
+    /// Extend positively identified live Codex power assertions across lid close. Managed
+    /// automatically by the user's Codex connection; unsupported or ambiguous assertions fail open.
     public var codexClosedLidExtensionEnabled: Bool = false
 
     /// Allow agents to place explicit, reasoned "keep awake" holds (via `adrafinil hold` or the

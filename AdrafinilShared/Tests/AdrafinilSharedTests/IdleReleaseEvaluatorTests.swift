@@ -124,6 +124,65 @@ struct IdleReleaseEvaluatorTests {
     }
 
     @Test
+    func `a multiplexed Desktop pid cannot keep stale sibling sessions active`() {
+        let e = IdleReleaseEvaluator()
+        let stale = Assertion(key: "codex:stale", tool: "codex", pid: 100, processName: "codex", acquiredAt: t0)
+        let current = Assertion(
+            key: "codex:current",
+            tool: "codex",
+            pid: 100,
+            processName: "codex",
+            acquiredAt: t0.addingTimeInterval(100),
+        )
+
+        _ = e.evaluate(
+            assertions: [stale],
+            now: t0,
+            config: cfg(),
+            pidAlive: { _ in true },
+            cpuTime: { _ in 1.0 },
+            pidMultiplexesSessions: { $0 == 100 },
+        )
+        let out = e.evaluate(
+            assertions: [stale, current],
+            now: t0.addingTimeInterval(120),
+            config: cfg(),
+            pidAlive: { _ in true },
+            cpuTime: { _ in 10.0 },
+            treeHoldsWakeAssertion: { _ in true },
+            pidMultiplexesSessions: { $0 == 100 },
+        )
+
+        #expect(keys(out) == ["codex:stale"])
+    }
+
+    @Test
+    func `a direct Codex CLI pid keeps process-tree activity semantics`() {
+        let e = IdleReleaseEvaluator()
+        let cli = Assertion(key: "codex:cli", tool: "codex", pid: 101, processName: "codex", acquiredAt: t0)
+
+        _ = e.evaluate(
+            assertions: [cli],
+            now: t0,
+            config: cfg(),
+            pidAlive: { _ in true },
+            cpuTime: { _ in 1.0 },
+            pidMultiplexesSessions: { _ in false },
+        )
+        let out = e.evaluate(
+            assertions: [cli],
+            now: t0.addingTimeInterval(120),
+            config: cfg(),
+            pidAlive: { _ in true },
+            cpuTime: { _ in 10.0 },
+            treeHoldsWakeAssertion: { _ in true },
+            pidMultiplexesSessions: { _ in false },
+        )
+
+        #expect(out.isEmpty)
+    }
+
+    @Test
     func `a burst of activity resets the idle clock`() {
         let e = IdleReleaseEvaluator()
         let a = assertion(acquiredAt: t0, pid: 100)

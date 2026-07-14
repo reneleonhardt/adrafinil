@@ -46,10 +46,13 @@ public struct ObservedCodexAssertion: Sendable, Hashable {
 
 /// Fail-closed matching of macOS power assertions to Codex Desktop/CLI process families.
 public enum CodexAssertionClassifier {
+    public static let desktopAggregateKeyPrefix = "observed:codex-desktop:"
+
     public static func classify(
         assertions: [PowerAssertionRecord],
         processes: [ProcessSnapshot],
-        hookPIDs _: Set<pid_t>,
+        hookPIDs: Set<pid_t>,
+        supportedDesktopOwnerPIDs: Set<pid_t> = [],
     ) -> Set<ObservedCodexAssertion> {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         var result: Set<ObservedCodexAssertion> = []
@@ -57,35 +60,60 @@ public enum CodexAssertionClassifier {
         for assertion in assertions {
             guard assertion.ownerPID > 0,
                   !assertion.assertionID.isEmpty,
-                  assertion.type == "PreventUserIdleSystemSleep",
                   let owner = byPID[assertion.ownerPID] else { continue }
 
-            // Only the verified direct-owner shape is enabled. Descendant tools (shells,
-            // caffeinate, user commands) need their own lifecycle-tested fingerprint first.
-            let directCodexFamily = isCodexProcess(owner) && !owner.arguments.contains("app-server")
-            // Generic ChatGPT/Codex Desktop `Electron` assertions are deliberately unsupported:
-            // the app-server PID is long-lived, so a missed hook release cannot prove a hook is
-            // still current. Enabling that shape would turn one stale hook into an indefinite hold.
-            guard directCodexFamily else { continue }
+            if assertion.type == "PreventUserIdleSystemSleep", assertion.name == "codex turn" {
+                // Only the verified direct-owner shape is enabled. Descendant tools (shells,
+                // caffeinate, user commands) need their own lifecycle-tested fingerprint first.
+                let directCodexFamily = isCodexProcess(owner) && hasVerifiedCLIArguments(owner.arguments)
+                if directCodexFamily {
+                    result.insert(ObservedCodexAssertion(
+                        key: "observed:codex:\(assertion.ownerPID):\(assertion.assertionID)",
+                        ownerPID: assertion.ownerPID,
+                        processName: "codex",
+                    ))
+                }
+                continue
+            }
+
+            guard assertion.type == "NoIdleSleepAssertion",
+                  assertion.name == "Electron",
+                  supportedDesktopOwnerPIDs.contains(owner.pid),
+                  isChatGPTDesktopOwner(owner) else { continue }
+            let appServerPIDs = desktopAppServerPIDs(descendingFrom: owner.pid, processes: processes, byPID: byPID)
+            guard !appServerPIDs.isEmpty, appServerPIDs.isDisjoint(with: hookPIDs) else { continue }
 
             result.insert(ObservedCodexAssertion(
-                key: "observed:codex:\(assertion.ownerPID):\(assertion.assertionID)",
-                ownerPID: assertion.ownerPID,
-                processName: "codex",
+                key: "\(desktopAggregateKeyPrefix)\(owner.pid)",
+                ownerPID: owner.pid,
+                processName: "Codex Desktop",
             ))
         }
         return result
     }
 
-    /// Detects the known Desktop shape for diagnostics only. It is never returned by `classify`:
-    /// the generic Electron assertion cannot safely identify a particular Codex turn.
+    /// Exact Desktop build whose aggregate Electron assertion lifecycle has been verified.
+    /// Future builds remain disabled until their lifecycle is tested explicitly.
+    public static func isSupportedDesktopBuild(
+        bundleIdentifier: String?,
+        version: String?,
+        build: String?,
+    ) -> Bool {
+        bundleIdentifier == "com.openai.codex"
+            && version == "26.707.72221"
+            && build == "5307"
+    }
+
+    /// Detects a known Desktop shape that is not enabled for aggregate observation.
     public static func hasUnsupportedDesktopFingerprint(
         assertions: [PowerAssertionRecord],
         processes: [ProcessSnapshot],
+        supportedDesktopOwnerPIDs: Set<pid_t> = [],
     ) -> Bool {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         return assertions.contains { assertion in
             guard assertion.type == "NoIdleSleepAssertion", assertion.name == "Electron",
+                  !supportedDesktopOwnerPIDs.contains(assertion.ownerPID),
                   let owner = byPID[assertion.ownerPID] else { return false }
             let path = owner.executablePath.lowercased()
             guard path.contains("/chatgpt.app/contents/macos/chatgpt")
@@ -97,9 +125,36 @@ public enum CodexAssertionClassifier {
         }
     }
 
+    private static func isChatGPTDesktopOwner(_ process: ProcessSnapshot) -> Bool {
+        process.executablePath.lowercased() == "/applications/chatgpt.app/contents/macos/chatgpt"
+    }
+
+    private static func desktopAppServerPIDs(
+        descendingFrom ownerPID: pid_t,
+        processes: [ProcessSnapshot],
+        byPID: [pid_t: ProcessSnapshot],
+    ) -> Set<pid_t> {
+        Set(processes.compactMap { process in
+            guard isCodexProcess(process), process.arguments.contains("app-server"),
+                  ancestorChain(from: process.pid, in: byPID).contains(where: { $0.pid == ownerPID })
+            else { return nil }
+            return process.pid
+        })
+    }
+
     private static func isCodexProcess(_ process: ProcessSnapshot) -> Bool {
         let basename = (process.executablePath as NSString).lastPathComponent.lowercased()
-        return basename == "codex"
+        return isCodexExecutableName(basename)
+    }
+
+    private static func hasVerifiedCLIArguments(_ arguments: [String]) -> Bool {
+        guard let argv0 = arguments.first else { return false }
+        let basename = (argv0 as NSString).lastPathComponent.lowercased()
+        return isCodexExecutableName(basename) && !arguments.dropFirst().contains("app-server")
+    }
+
+    private static func isCodexExecutableName(_ basename: String) -> Bool {
+        basename == "codex"
             || basename.hasPrefix("codex-aarch64-")
             || basename.hasPrefix("codex-x86_64-")
     }
@@ -123,6 +178,38 @@ public enum CodexAssertionClassifier {
 public enum CodexObservationSample: Sendable {
     case success(Set<ObservedCodexAssertion>)
     case failure
+}
+
+/// Serializes observer reads and rejects a result after its fail-closed timeout fires.
+/// A timed-out read remains active until it actually completes, preventing overlapping snapshots.
+public struct CodexObservationSampleWatchdog: Sendable {
+    private var nextToken: UInt = 0
+    private var activeToken: UInt?
+    private var timedOutToken: UInt?
+
+    public init() {}
+
+    public mutating func begin() -> UInt? {
+        guard activeToken == nil else { return nil }
+        nextToken &+= 1
+        activeToken = nextToken
+        return nextToken
+    }
+
+    public mutating func markTimedOut(_ token: UInt) -> Bool {
+        guard activeToken == token, timedOutToken != token else { return false }
+        timedOutToken = token
+        return true
+    }
+
+    /// Returns whether the result is still eligible to update observer state.
+    public mutating func complete(_ token: UInt) -> Bool {
+        guard activeToken == token else { return false }
+        activeToken = nil
+        let isEligible = timedOutToken != token
+        timedOutToken = nil
+        return isEligible
+    }
 }
 
 /// Debounces positive/negative samples and expires stale state when system reads stop succeeding.

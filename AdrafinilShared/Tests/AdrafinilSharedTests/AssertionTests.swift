@@ -52,14 +52,31 @@ struct AssertionTests {
     }
 
     @Test
+    func `Desktop aggregate observation is distinguishable from a task assertion`() {
+        let aggregate = Assertion(
+            key: "\(CodexAssertionClassifier.desktopAggregateKeyPrefix)42",
+            tool: "codex",
+            pid: 42,
+            processName: "Codex Desktop",
+            origin: .observedCodex,
+        )
+        let task = Assertion(key: "codex:task", tool: "codex", pid: 42, processName: "codex")
+
+        #expect(aggregate.isAggregateCodexDesktopObservation)
+        #expect(!task.isAggregateCodexDesktopObservation)
+    }
+
+    @Test
     func `Codex lid extension status roundtrips and missing field defaults disabled`() throws {
         var status = DaemonStatus(
             isBlocking: false, assertions: [], lidClosed: false, helperConnected: true,
             cpuTemperatureCelsius: nil, lastEvent: nil,
         )
-        status.codexLidExtensionStatus = .unsupported
-        let decoded = try JSONDecoder().decode(DaemonStatus.self, from: JSONEncoder().encode(status))
-        #expect(decoded.codexLidExtensionStatus == .unsupported)
+        for expected in [CodexLidExtensionStatus.unsupported, .helperUnavailable] {
+            status.codexLidExtensionStatus = expected
+            let decoded = try JSONDecoder().decode(DaemonStatus.self, from: JSONEncoder().encode(status))
+            #expect(decoded.codexLidExtensionStatus == expected)
+        }
 
         let legacy = try JSONDecoder().decode(
             DaemonStatus.self,

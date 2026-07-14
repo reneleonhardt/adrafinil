@@ -574,7 +574,12 @@ final class Daemon {
         }
         codexAssertionObserver.hookPIDSource = { [weak self] in
             guard let self else { return [] }
-            return Set(self.codexHookCandidates.values.lazy.map(\.pid).filter { $0 > 0 })
+            let blockingHooks = await self.registry.snapshot().lazy.filter {
+                $0.tool == AgentKind.codex.rawValue && $0.origin == .hook && $0.pid > 0
+            }.map(\.pid)
+            return Set(blockingHooks).union(
+                self.codexHookCandidates.values.lazy.map(\.pid).filter { $0 > 0 },
+            )
         }
         codexAssertionObserver.onActiveChange = { [weak self] observed in
             guard let self else { return }
@@ -587,8 +592,8 @@ final class Daemon {
     }
 
     /// Moves live direct-CLI Codex hooks out of the blocking registry when the opt-in is enabled at
-    /// runtime. Desktop app-server hooks remain task-scoped blocking signals; the observer cannot
-    /// safely infer Desktop work from its generic Electron assertion.
+    /// runtime. Desktop app-server hooks remain the preferred task-scoped signals; the observer uses
+    /// its version-guarded aggregate fallback only while no Desktop hook is active.
     private func migrateCodexHooksToObserverCandidates() async {
         var changed = false
         for assertion in await registry.snapshot()
@@ -933,7 +938,7 @@ final class Daemon {
 
     private func beginAwayTracking(snapshot: [Assertion]) {
         lidClosedAt = Date()
-        heldAtClose = snapshot.map {
+        heldAtClose = snapshot.filter { !$0.isAggregateCodexDesktopObservation }.map {
             ($0.key, $0.tool, AgentKind(rawValue: $0.tool)?.displayName ?? $0.tool, $0.acquiredAt)
         }
         awayReleasedAt = [:]

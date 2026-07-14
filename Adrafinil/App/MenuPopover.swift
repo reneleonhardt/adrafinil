@@ -110,8 +110,9 @@ struct MenuPopover: View {
                         daemonWarningsCard(live.warnings).transition(.popoverSection)
                     }
 
-                    if !live.assertions.isEmpty {
-                        agentList(live.assertions, now: now).transition(.popoverSection)
+                    let visibleAssertions = live.assertions.filter { !isAggregateDesktopObservation($0) }
+                    if !visibleAssertions.isEmpty {
+                        agentList(visibleAssertions, now: now).transition(.popoverSection)
                     }
                 } else {
                     HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
@@ -142,7 +143,8 @@ struct MenuPopover: View {
     /// many rows the agent list has. Excludes `now`, so the 5-second tick doesn't trigger animation.
     /// Excludes `confirmingQuit` too — the confirmation is now an overlay that doesn't resize the panel.
     private func layoutSignature(_ live: DaemonStatus?, _ hero: HeroState) -> String {
-        "\(pickingDuration)|\(customMode)|\(status.serviceState)|\(status.repairPhase)|\(status.lastError != nil)|\(hero)|\(live?.assertions.count ?? -1)|\(live?.codexLidExtensionStatus.rawValue ?? "")|\(status.driftedAgents.count)|\(live?.warnings.count ?? 0)|\(status.codexNeedsTrust)|\(status.updateCheck.availableVersion ?? "")"
+        let visibleCount = live?.assertions.count(where: { !isAggregateDesktopObservation($0) }) ?? -1
+        return "\(pickingDuration)|\(customMode)|\(status.serviceState)|\(status.repairPhase)|\(status.lastError != nil)|\(hero)|\(visibleCount)|\(live?.codexLidExtensionStatus.rawValue ?? "")|\(status.driftedAgents.count)|\(live?.warnings.count ?? 0)|\(status.codexNeedsTrust)|\(status.updateCheck.availableVersion ?? "")"
     }
 
     /// The daemon snapshot with TTL-expired holds dropped, so a hold disappears the instant its
@@ -245,6 +247,10 @@ struct MenuPopover: View {
                   seen.insert(assertion.tool).inserted else { return nil }
             return AgentKind(rawValue: assertion.tool)
         }
+    }
+
+    private func isAggregateDesktopObservation(_ assertion: Assertion) -> Bool {
+        assertion.isAggregateCodexDesktopObservation
     }
 
     private func agentSummary(_ agents: [AgentKind]) -> String {

@@ -44,6 +44,12 @@ public struct Assertion: Codable, Sendable, Hashable, Identifiable {
         Date().timeIntervalSince(acquiredAt)
     }
 
+    /// One hookless Desktop activity signal can cover several concurrent tasks, so it must never
+    /// be presented as a task row, task count, or per-task duration.
+    public var isAggregateCodexDesktopObservation: Bool {
+        key.hasPrefix(CodexAssertionClassifier.desktopAggregateKeyPrefix)
+    }
+
     /// Seconds until `expiresAt`, or nil if the assertion has no TTL. Negative once expired.
     public var timeRemaining: TimeInterval? {
         expiresAt.map { $0.timeIntervalSince(Date()) }

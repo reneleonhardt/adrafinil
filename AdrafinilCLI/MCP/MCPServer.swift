@@ -215,8 +215,12 @@ enum MCPServer {
         guard !status.assertions.isEmpty else {
             return "The Mac is sleeping normally — nothing is keeping it awake."
         }
-        var lines = ["The Mac is being kept awake by \(status.assertions.count) item(s):"]
-        for a in status.assertions {
+        let visibleAssertions = status.assertions.filter { !$0.isAggregateCodexDesktopObservation }
+        var lines = ["The Mac is being kept awake:"]
+        if status.assertions.contains(where: \.isAggregateCodexDesktopObservation) {
+            lines.append("• [agent] Codex Desktop — working (aggregate activity)")
+        }
+        for a in visibleAssertions {
             let kind = ManualHold.isHoldKey(a.key) ? "hold" : "agent"
             var line = "• [\(kind)] \(a.tool)"
             if let reason = a.reason, !reason.isEmpty { line += " — \(reason)" }

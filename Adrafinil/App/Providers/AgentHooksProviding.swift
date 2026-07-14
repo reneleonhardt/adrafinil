@@ -1,6 +1,58 @@
 import AdrafinilShared
 import AppKit
 import Foundation
+import Observation
+import OSLog
+
+/// The app-wide settings source of truth. Setup is hosted in a separate AppKit window, so keeping
+/// this shared prevents a successful Codex connection there from leaving SwiftUI's root state stale.
+@MainActor
+@Observable
+final class AppSettingsStore {
+    static let shared = AppSettingsStore()
+    var settings = AdrafinilSettings.load()
+    private init() {}
+}
+
+/// Keeps the persisted observer preference aligned with the user's Codex connection without making
+/// Codex's native sleep setting a second source of truth. The daemon still requires a verified live
+/// power assertion before it blocks sleep.
+@MainActor
+enum CodexLidExtensionSettingsSync {
+    private static let log = Logger(subsystem: AdrafinilConstants.appBundleID, category: "CodexSettings")
+
+    static func settingsForLaunch(isConnected: Bool) -> AdrafinilSettings {
+        let current = AdrafinilSettings.load()
+        let enabled = CodexLidExtensionConfiguration.onLaunch(
+            current: current.codexClosedLidExtensionEnabled,
+            isConnected: isConnected,
+        )
+        guard enabled != current.codexClosedLidExtensionEnabled else { return current }
+
+        var updated = current
+        updated.codexClosedLidExtensionEnabled = enabled
+        do {
+            try updated.save()
+            Task { try? await DaemonClient.shared.reloadSettings() }
+            return updated
+        } catch {
+            log.error("Couldn't enable the Codex lid extension during launch migration: \(error.localizedDescription, privacy: .public)")
+            return current
+        }
+    }
+
+    static func applyConnectionChange(for kind: AgentKind, isConnected: Bool) throws {
+        guard kind == .codex else { return }
+        var settings = AdrafinilSettings.load()
+        let enabled = CodexLidExtensionConfiguration.afterConnectionChange(isConnected: isConnected)
+        guard enabled != settings.codexClosedLidExtensionEnabled else { return }
+
+        settings.codexClosedLidExtensionEnabled = enabled
+        try settings.save()
+        AppSettingsStore.shared.settings = settings
+        Task { try? await DaemonClient.shared.reloadSettings() }
+    }
+}
 
 /// Hook install/inspect operations for the Agents settings tab and the installer's agent list.
 /// Live wraps `HookInstaller` + `CLISymlinker`; previews inject canned install states.
@@ -35,6 +87,8 @@ protocol AgentHooksProviding {
 
 @MainActor
 struct LiveAgentHooksProvider: AgentHooksProviding {
+    private let log = Logger(subsystem: AdrafinilConstants.appBundleID, category: "AgentHooks")
+
     private var installer: HookInstaller {
         HookInstaller(cliPath: CLISymlinker.hookCLIPath)
     }
@@ -46,17 +100,47 @@ struct LiveAgentHooksProvider: AgentHooksProviding {
         installer.installState(for: kind)
     }
     func install(for kind: AgentKind) throws {
-        _ = try installer.install(for: kind, dryRun: false)
+        try applyHookConnectionChange(for: kind, isConnected: true) {
+            _ = try installer.install(for: kind, dryRun: false)
+        }
         // The core install rewrites the agent's hook set, and a preceding disconnect stripped every
         // Adrafinil handler — including the separately-toggled background-shell hook. Re-apply it here
         // when the setting is on, so reconnecting an agent doesn't silently drop background-shell
         // keep-awake. (Settings are persisted synchronously on toggle, so this reads the live value.)
         if AdrafinilSettings.load().keepAwakeForBackgroundBash, installer.supportsBackgroundHold(for: kind) {
-            try? installer.installBackgroundHold(for: kind)
+            _ = try? installer.installBackgroundHold(for: kind)
         }
     }
     func uninstall(for kind: AgentKind) throws {
-        try installer.uninstall(for: kind)
+        try applyHookConnectionChange(for: kind, isConnected: false) {
+            _ = try installer.uninstall(for: kind)
+        }
+    }
+
+    /// Keep the hook and guarded-observer sides of the Codex toggle consistent. Persist the user's
+    /// intent first; if the hook write then fails, restore the previous preference before surfacing
+    /// the original hook error.
+    private func applyHookConnectionChange(
+        for kind: AgentKind,
+        isConnected: Bool,
+        operation: () throws -> Void,
+    ) throws {
+        guard kind == .codex else {
+            try operation()
+            return
+        }
+        let previous = AdrafinilSettings.load().codexClosedLidExtensionEnabled
+        try CodexLidExtensionSettingsSync.applyConnectionChange(for: kind, isConnected: isConnected)
+        do {
+            try operation()
+        } catch {
+            do {
+                try CodexLidExtensionSettingsSync.applyConnectionChange(for: kind, isConnected: previous)
+            } catch let rollbackError {
+                log.error("Couldn't roll back Codex observer configuration after a hook error: \(rollbackError.localizedDescription, privacy: .public)")
+            }
+            throw error
+        }
     }
 
     func codexTrustStatus() -> CodexHookTrust.Status {

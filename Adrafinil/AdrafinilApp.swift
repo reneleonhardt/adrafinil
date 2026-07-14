@@ -5,9 +5,15 @@ import SwiftUI
 struct AdrafinilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @State private var status: AppStatusModel
-    @State private var settings: AdrafinilSettings = .load()
+    @State private var settingsStore: AppSettingsStore
 
     init() {
+        let hooks = LiveAgentHooksProvider()
+        let store = AppSettingsStore.shared
+        store.settings = CodexLidExtensionSettingsSync.settingsForLaunch(
+            isConnected: hooks.installState(for: .codex) == .installed,
+        )
+        _settingsStore = State(initialValue: store)
         #if DEBUG
             // Back the menu-bar model with mock data so the debug control panel can drive scenarios
             // live. `DebugControl` keeps a reference so it can force an immediate refresh on switch.
@@ -22,15 +28,16 @@ struct AdrafinilApp: App {
     }
 
     var body: some Scene {
+        @Bindable var settingsStore = settingsStore
         // The insertion binding persists on every set: removing the icon by ⌘-dragging it out
         // flips the binding directly (never passing through SettingsView's onChange, which only
         // exists while that window is open), and an unsaved removal would silently revert on
         // relaunch.
         MenuBarExtra(isInserted: Binding(
-            get: { settings.showInMenuBar },
+            get: { settingsStore.settings.showInMenuBar },
             set: { newValue in
-                settings.showInMenuBar = newValue
-                try? settings.save()
+                settingsStore.settings.showInMenuBar = newValue
+                try? settingsStore.settings.save()
             },
         )) {
             MenuPopover(status: status)
@@ -40,7 +47,7 @@ struct AdrafinilApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(appSettings: $settings)
+            SettingsView(appSettings: $settingsStore.settings)
                 .frame(width: 520, height: 560)
         }
         // The first-run setup window (InstallerView) is presented from AppDelegate via AppKit,

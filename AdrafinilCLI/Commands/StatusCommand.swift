@@ -35,9 +35,14 @@ enum StatusCommand {
             return
         }
 
+        let visibleAssertions = status.assertions.filter { !$0.isAggregateCodexDesktopObservation }
+        let aggregateDesktopActive = status.assertions.contains(where: \.isAggregateCodexDesktopObservation)
         print("Adrafinil — \(status.isBlocking ? "blocking sleep" : "idle")")
-        print("  Assertions: \(status.assertions.count)")
-        for a in status.assertions {
+        print("  Assertions: \(visibleAssertions.count)")
+        if aggregateDesktopActive {
+            print("    • Codex Desktop — working (aggregate activity)")
+        }
+        for a in visibleAssertions {
             let mins = Int(a.age / 60)
             let secs = Int(a.age) % 60
             print("    • \(a.tool) [\(a.key)] — \(mins)m \(secs)s\(a.reason.map { " — \($0)" } ?? "")")
