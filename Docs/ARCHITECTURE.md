@@ -24,6 +24,7 @@ Three runtime components plus a CLI, across three privilege tiers:
 │  • Process watchers (kqueue NOTE_EXIT + periodic sweep)            │
 │  • Thermal monitor (SMC)  • Lid-state monitor (IORegistry)         │
 │  • Low-battery monitor    • Lid-close chime  • wake re-assertion   │
+│  • Codex power-assertion observer (connection-gated, fail-closed)   │
 │  • Listens on ~/Library/Application Support/Adrafinil/cli.sock     │
 └───────────────────────┬────────────────────────────────────────────┘
                         │ XPC (privileged Mach service)
@@ -101,25 +102,25 @@ These support shell-command hooks with a session-start and (mostly) a session-en
 | Tool | Config path | Start event | End event |
 |------|-------------|-------------|-----------|
 | Claude Code | `~/.claude/settings.json` | `UserPromptSubmit` | `Stop` + `Notification`[`idle_prompt`] |
-| Codex | `~/.codex/hooks.json` | `SessionStart` | — (process-exit; `Stop` is per-turn, see §3.5) |
+| Codex | `~/.codex/hooks.json` | `UserPromptSubmit` | `Stop` |
 | Cursor | `~/.cursor/hooks.json` | `sessionStart` | `sessionEnd` |
 | Gemini CLI | `~/.gemini/settings.json` | `SessionStart` | `SessionEnd` |
 
 Claude Code, Codex, and Gemini CLI share a nested JSON shape (`{"hooks": {event: [{"hooks": [{type, command}]}]}}`); Cursor uses a flatter shape (`{"command": …}` entries directly). Only Claude Code also exposes a real session-id env var; the others deliver the id only on stdin.
 
-**Claude Code holds are activity-scoped** (others are still session-scoped). It acquires on
-`UserPromptSubmit` (a turn begins) and releases on `Stop` (the agent finishes responding,
+**Claude Code and Codex holds are activity-scoped.** They acquire on
+`UserPromptSubmit` (a turn begins) and release on `Stop` (the agent finishes responding,
 `reason: 'completed'` in the query loop), so an open-but-idle session at the prompt holds nothing
 and the Mac can sleep — only an actively-working turn keeps it awake. An **Esc-interrupt** is the one
-turn-end that fires no `Stop` (the abort short-circuits it), and Claude Code has no interrupt hook.
+turn-end that fires no `Stop` (the abort short-circuits it), and neither tool has an interrupt hook.
 The reliable catch is the daemon's **CPU-idle sweep** (§4): an interrupted session's process tree
 drops to ~idle and the sweep releases it after the idle window. The `Notification`-matched-`idle_prompt`
 release hook is a best-effort fast-path (Claude's "waiting for input" notification is gated by
 version/focus/channel and often doesn't fire, so it isn't relied upon). The process-exit watcher
 (§3.4) covers a terminal closed mid-turn, so no `SessionEnd` hook is needed. Upgrading strips the legacy `SessionStart`/`SessionEnd`
 entries (the shape's `obsoleteEvents`) so a stale `SessionStart` → acquire can't re-pin the whole
-session. Codex/Cursor/Gemini per-turn event names aren't device-verified yet, so they stay
-session-scoped with the CPU-idle sweep as their idle backstop.
+session. Codex also refreshes its hold on `PostToolUse`; Cursor and Gemini remain session-scoped
+with the CPU-idle sweep as their idle backstop.
 
 ### 3.3 Tier-2 agents (partial / non-trivial integration)
 
@@ -135,29 +136,37 @@ session-scoped with the CPU-idle sweep as their idle backstop.
 
 The daemon maps known agent binary names to their `AgentKind` (`AgentKind.byBinaryName`). A kqueue watcher fires `NOTE_EXIT` on watched PIDs; a periodic sweep (every 30s) catches anything launched between events and re-arms watches. This both force-releases assertions when an owning process dies without firing its end hook, and optionally (off by default) auto-acquires for sniffed agents with no hook installed.
 
-### 3.5 Codex guarded assertion observer
+### 3.5 Codex guarded native-activity protection
 
-Codex's experimental `features.prevent_idle_sleep` owns ordinary idle-sleep prevention while a
-turn is active. With Adrafinil's separate advanced setting enabled, the daemon samples macOS power
-assertions and one coherent process table every two seconds. Classification is deliberately narrow:
+Connecting Codex enables its guarded observer; disconnecting Codex disables it. Codex Desktop
+remains hook-first. If no Desktop task hook is active, the observer can use one
+aggregate Desktop activity signal on an explicitly verified app build. For the CLI, Codex's
+experimental `features.prevent_idle_sleep` owns ordinary idle-sleep prevention during active work.
+Adrafinil can extend verified live work across lid close. The daemon samples macOS power assertions
+and a matching process table every two seconds.
 
-Codex Desktop and the Codex CLI read and write the same `~/.codex/config.toml` feature flag. The app
-parses it only for UI guidance; missing or unreadable config is not a runtime gate. An explicitly
-disabled flag produces guidance only when Adrafinil's lid extension is enabled. The actual observed
-power assertion remains authoritative.
+Codex Desktop and the CLI share the same `~/.codex/config.toml` feature flag. Adrafinil reads it only
+for setup guidance; the live assertion it enables is the capability gate. Missing, disabled, or
+unreadable config does not block Desktop hooks, but guarded CLI and aggregate fallback protection
+remain inactive until a supported live assertion appears.
 
-1. The assertion must be `PreventUserIdleSystemSleep`, have a stable kernel identifier, and be owned directly by a known Codex CLI executable. Unverified descendants are rejected.
-2. The same key must appear in two successful samples before arming and disappear from two successful samples before release. Read failures never arm or refresh state; ten seconds without a successful sample expires active observations.
-3. Observer-derived assertions have their own origin and are never persisted. Pause, cutouts, force-release, and helper failure clear the extension; force-release suppresses the current kernel keys until they disappear.
-4. The current Desktop shape — `NoIdleSleepAssertion` named `Electron`, owned by ChatGPT with a long-lived Codex app-server child — is diagnostics-only. Even a same-family hook can become stale after a missed Stop event, so Desktop remains unsupported and normal sleep stays enabled.
+1. The assertion must be `PreventUserIdleSystemSleep`, have a stable kernel identifier, and belong directly to a known Codex CLI executable.
+2. The same key must appear twice before protection starts and disappear twice before it ends. Failed reads never start or refresh protection; ten seconds without a successful sample expires it.
+3. Observed assertions are temporary and never persisted. Pause, safety cutouts, force-release, and helper failure clear them.
+4. Codex Desktop's Electron assertion is accepted only as one aggregate signal on verified build 26.707.72221 (5307) and only when no Desktop hook is active. Other builds remain diagnostic-only.
 
-Codex hook entries are not silently removed, but while this observer mode is enabled they are
-correlation/UI telemetry only and never create blocking state. Background work that outlives a
-turn must hold its own supported assertion or request an explicit TTL-bounded MCP/CLI hold.
+In guarded mode, CLI hooks provide context while verified live activity controls protection.
+Desktop task hooks stay on the normal blocking path. Per-task heartbeats prevent the shared Desktop
+process from keeping finished work active. The aggregate fallback reports only that Codex is working,
+not how many tasks or for how long. Longer background work must hold its own supported power assertion
+or request a time-limited MCP/CLI hold.
 
 ### 3.6 Subagent and resume semantics
 
-For Claude Code, every turn re-fires `UserPromptSubmit` → acquire and `Stop` → release on the *same* session key, so a multi-turn session cycles acquire→release→acquire harmlessly; subagents run inside a turn (their `SubagentStop` is not wired). For the session-scoped agents, `SessionStart` fires on resume and clear, and subagents fire their own start/end. Reference counting handles all of it: each acquire is keyed by `(tool, session_key)`, release with the same key is idempotent, a re-acquire of a live key just refreshes its activity timestamp, and releases for unknown keys are warnings, not errors.
+Claude Code and Codex re-fire `UserPromptSubmit` → acquire and `Stop` → release on the same session
+key for every turn. Codex also gives backgrounded subagents their own `SubagentStart`/`SubagentStop`
+hold. Session-scoped agents fire their start event on resume and clear. Reference counting makes
+re-acquire and release idempotent across all paths.
 
 ---
 

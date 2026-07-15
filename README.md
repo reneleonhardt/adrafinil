@@ -61,6 +61,7 @@ moment that work finishes.
 - **Hook integration for 9 agents.** One-click installer wires Adrafinil into the hook systems of Claude Code, Codex, Cursor, Gemini CLI, Aider, Hermes, OpenCode, Cline, and Pi.
 - **Sub-50ms CLI.** `adrafinil acquire` / `release` are called from agent hooks and round-trip to the daemon in under 50ms, so they never stall an agent's workflow.
 - **Reference-counted assertions.** Overlapping sessions stack cleanly; sleep unblocks only when the last one releases.
+- **First-class Codex support.** Connecting Codex enables guarded lid extension automatically: Desktop stays hook-first, with verified native activity covering CLI work and hook gaps.
 - **Thermal cutout.** If skin/CPU temperature crosses threshold while the lid is closed, all assertions are force-released so a bag-bound Mac can't cook itself.
 - **Idle release.** Assertions whose owning process has died or gone CPU-idle for N minutes are dropped automatically.
 - **Process sniffing (optional).** The daemon can auto-acquire when it sees a known agent binary running, even without hooks installed.
@@ -118,26 +119,20 @@ adrafinil acquire <session-key> --tool claude-code --reason "long build"   # whe
 adrafinil release <session-key>                                            # when the agent goes idle
 ```
 
-Holds are **activity-scoped**, not session-scoped: Claude Code acquires on `UserPromptSubmit` and
-releases on `Stop`, so the Mac is only kept awake while the agent is actually working — an
+Holds are **activity-scoped**, not session-scoped: Claude Code and Codex acquire on
+`UserPromptSubmit` and release on `Stop`, so the Mac is only kept awake while an agent is working — an
 open-but-idle session at the prompt lets it sleep normally.
 
 The daemon refcounts by session key and asks the helper to block sleep while the count is non-zero.
 
-Codex has an additional opt-in path under Settings → Safety. Enable **Prevent sleep while running**
-in Codex first (`features.prevent_idle_sleep = true`). Codex Desktop and the Codex CLI share this
-single setting in `~/.codex/config.toml`; it is not configured independently per app. Adrafinil can then observe a live
-`PreventUserIdleSystemSleep` assertion owned directly by the Codex CLI and extend that work across
-lid close. It requires two consecutive observations before arming, removes the extension after two
-absences, and expires stale observations after ten seconds of read failures. Codex hooks never
-create a block in this mode. Codex Desktop currently exposes only a generic ChatGPT-owned
-`NoIdleSleepAssertion` named `Electron`; Adrafinil reports that shape as unsupported and leaves
-normal sleep enabled rather than risk a false positive.
+Codex follows a small, explicit decision path:
 
-When lid extension is enabled, the menu warns if Codex sleep prevention is explicitly off. Missing
-or unreadable config produces no speculative error because the guarded runtime relies on the actual
-macOS power assertion. With lid extension switched off, existing hook and manual-hold behavior is
-unchanged regardless of this Codex setting.
+- Connecting Codex enables guarded observation; disconnecting it disables automatic Codex protection.
+- Desktop task hooks remain authoritative regardless of Codex's sleep setting.
+- Desktop and CLI share `features.prevent_idle_sleep` in `~/.codex/config.toml`. Its live power
+  assertion gates guarded CLI protection and the Desktop fallback.
+- Without an active Desktop hook, only the verified ChatGPT build may provide one aggregate
+  “Codex working” signal. It never claims a task count or duration; unsupported or stale signals are ignored.
 
 An agent can also keep the Mac awake for a background task that outlives its reply (a long build or
 deploy) with a time-boxed **hold** — either by calling `adrafinil hold` directly or, for MCP-capable
@@ -221,6 +216,7 @@ Four products across three privilege tiers (full detail, including the Xcode pro
 ## Quirks worth knowing
 
 - **Public IOPM assertions don't beat clamshell sleep.** `IOPMAssertionCreateWithName` with the public types (and therefore `caffeinate`) will not keep a lid-closed Mac awake. Adrafinil's v1 uses `pmset disablesleep 1`, which is blunt (it also disables idle sleep) and *must* be cleared on shutdown or it leaks — the helper resets to `disablesleep 0` on respawn before re-applying state.
+- **Background work needs explicit intent.** A process that outlives an agent turn is not inferred from its name. It must hold its own supported power assertion, use an MCP/CLI hold with a TTL, or be covered by a supported agent integration.
 - **Daemon handlers run on arbitrary queues.** XPC and socket callbacks can arrive on any dispatch queue, so the assertion registry and shared state are synchronized accordingly. Tread carefully around concurrency when modifying the daemon.
 - **The CLI is on a latency budget.** `acquire`/`release` are in the hot path of every agent session, hence static lookups (e.g. `AgentKind.allBinaryNames`) and a thin socket protocol instead of full XPC for the CLI ↔ daemon hop.
 
